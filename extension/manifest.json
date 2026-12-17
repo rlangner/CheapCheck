@@ -1,0 +1,61 @@
+{
+  "manifest_version": 3,
+  "name": "CheapCheck — Variant-Verified Price Finder",
+  "version": "1.0.13",
+  "description": "Exposes bait-and-switch variant prices and accessories on Google, AliExpress, eBay, Facebook Marketplace, and Mercari using your real browser with zero search API fees.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://www.google.com/*",
+    "https://www.aliexpress.us/*",
+    "https://www.aliexpress.com/*",
+    "https://www.ebay.com/*",
+    "https://www.facebook.com/*",
+    "https://www.mercari.com/*",
+    "https://*/*",
+    "http://localhost/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "CheapCheck",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.google.com/search*",
+        "https://www.aliexpress.us/w/*",
+        "https://www.aliexpress.com/w/*",
+        "https://www.aliexpress.us/wholesale*",
+        "https://www.aliexpress.com/wholesale*",
+        "https://*.ebay.com/sch/*",
+        "https://*.ebay.com/shop/*",
+        "https://*.ebay.com/b/*",
+        "https://*.ebay.ca/sch/*",
+        "https://*.ebay.co.uk/sch/*",
+        "https://www.facebook.com/marketplace*",
+        "https://www.mercari.com/*"
+      ],
+      "js": [
+        "content-search.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
