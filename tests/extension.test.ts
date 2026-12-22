@@ -5,6 +5,7 @@ import {
   parsePriceNumber,
   parseQueryToSpec,
   triageSearchCard,
+  unwrapRedirectUrl,
 } from '../extension/src/matcher.js';
 import { extractSearchQueryFromUrl } from '../extension/src/search-parsers.js';
 import type { ExtractedProductPage } from '../extension/src/types.js';
@@ -677,5 +678,85 @@ describe('Facebook Marketplace & Mercari support', () => {
       variants: [],
     };
     expect(matchExtractedPage(unparsedRangeTitle, spec).matches).toBe(false);
+
+    // Defensive check: malformed/cached pages with missing or non-string title/description must never throw TypeError
+    const malformedPage = {
+      ...ebayBaitListing,
+      extractor: 'facebook',
+      title: undefined,
+      description: null,
+      variants: undefined,
+    } as unknown as ExtractedProductPage;
+    expect(() => matchExtractedPage(malformedPage, spec)).not.toThrow();
+    expect(matchExtractedPage(malformedPage, spec).matches).toBe(false);
+  });
+
+  it('strips search quotes from phrases like "gen 2", merges unquoted "gen 2", and rejects Gen 1 listings with a stray 2', () => {
+    const quotedSpec = parseQueryToSpec('lenovo thinkpad t15g "gen 2"');
+    expect(quotedSpec.mustMatch).toEqual(['lenovo', 'thinkpad', 't15g', 'Gen 2']);
+
+    const unquotedSpec = parseQueryToSpec('lenovo thinkpad t15g gen 2');
+    expect(unquotedSpec.mustMatch).toEqual(['lenovo', 'thinkpad', 't15g', 'Gen 2']);
+
+    const minusSpec = parseQueryToSpec('thinkpad t15g "gen 2" -"gen 1" -parts');
+    expect(minusSpec.mustMatch).toEqual(['thinkpad', 't15g', 'Gen 2']);
+    expect(minusSpec.excludeTerms).toContain('Gen 1');
+    expect(minusSpec.excludeTerms).toContain('parts');
+
+    // Valid Gen 2 listing (even with 11th Gen Intel CPU!) MUST pass triage & page verification
+    const gen2Title = 'Lenovo ThinkPad T15g Gen 2 15.6" i7-11800H 11th Gen 32GB 1TB RTX 3070';
+    expect(triageSearchCard({ title: gen2Title, isAuction: false }, quotedSpec).status).toBe('ok');
+
+    const gen2Page: ExtractedProductPage = {
+      url: 'https://www.ebay.com/itm/999000111222',
+      finalUrl: 'https://www.ebay.com/itm/999000111222',
+      store: 'eBay',
+      extractor: 'ebay',
+      status: 'ok',
+      title: gen2Title,
+      description: 'Clean workstation laptop.',
+      basePrice: 899,
+      currency: 'USD',
+      shippingPrice: 0,
+      condition: 'used',
+      isAuction: false,
+      inStock: true,
+      variants: [],
+      extractedAt: new Date().toISOString(),
+    };
+    expect(matchExtractedPage(gen2Page, quotedSpec).matches).toBe(true);
+    expect(matchExtractedPage(gen2Page, unquotedSpec).matches).toBe(true);
+
+    // "2nd Gen" phrasing also matches Gen 2
+    expect(
+      matchExtractedPage(
+        { ...gen2Page, title: 'Lenovo ThinkPad T15g 2nd Gen i9 64GB 2TB RTX 3080' },
+        quotedSpec
+      ).matches
+    ).toBe(true);
+
+    // Gen 1 listing with stray "2" (2TB, RTX 2070, M.2) MUST be rejected!
+    const gen1Title = 'Lenovo ThinkPad T15g Gen 1 i7 32GB 2TB M.2 SSD RTX 2070';
+    expect(triageSearchCard({ title: gen1Title, isAuction: false }, quotedSpec).status).toBe(
+      'likely_bait'
+    );
+    expect(matchExtractedPage({ ...gen2Page, title: gen1Title }, quotedSpec).matches).toBe(false);
+    expect(matchExtractedPage({ ...gen2Page, title: gen1Title }, unquotedSpec).matches).toBe(false);
+
+    // Listing missing Gen 2 altogether (only stray "2" in 2TB) MUST be rejected!
+    const missingGenTitle = 'Lenovo ThinkPad T15g i7 32GB 2TB SSD RTX 2070';
+    expect(triageSearchCard({ title: missingGenTitle, isAuction: false }, quotedSpec).status).toBe(
+      'likely_bait'
+    );
+    expect(matchExtractedPage({ ...gen2Page, title: missingGenTitle }, quotedSpec).matches).toBe(
+      false
+    );
+
+    // Unwraps Google Shopping googleadservices.com/pagead/aclk & nested google.com/url merchant redirects
+    expect(
+      unwrapRedirectUrl(
+        'https://www.googleadservices.com/pagead/aclk?sa=L&ai=DChcSE&adurl=https%3A%2F%2Fwww.ebay.com%2Fitm%2F237032671767'
+      )
+    ).toBe('https://www.ebay.com/itm/237032671767');
   });
 });

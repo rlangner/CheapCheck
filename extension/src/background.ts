@@ -326,7 +326,28 @@ async function runBatchVerification(
     }
 
     if (!page) {
-      page = await inspectUrlInBackgroundTab(candidate.url, settings.tabTimeoutSec);
+      if (candidate.url.startsWith('gshop-card://') || candidate.url.startsWith('fb-tile://')) {
+        page = {
+          url: candidate.url,
+          finalUrl: candidate.url,
+          store: candidate.store,
+          extractor: candidate.url.startsWith('fb-tile://') ? 'facebook' : 'generic',
+          status: 'ok',
+          title: candidate.title,
+          description: candidate.title,
+          basePrice: candidate.advertisedPrice,
+          currency: 'USD',
+          shippingPrice: candidate.shippingPrice,
+          shippingNote: candidate.shippingText,
+          condition: detectConditionFromText(candidate.conditionText || candidate.title),
+          isAuction: candidate.isAuction,
+          inStock: true,
+          variants: [],
+          extractedAt: new Date().toISOString(),
+        };
+      } else {
+        page = await inspectUrlInBackgroundTab(candidate.url, settings.tabTimeoutSec);
+      }
       if (
         page.status === 'ok' &&
         Boolean(page.title) &&
@@ -336,7 +357,35 @@ async function runBatchVerification(
       }
     }
 
-    const result = await evaluatePageForCandidate(candidate, page, spec, settings, fromCache);
+    let result: VerifiedListing;
+    try {
+      result = await evaluatePageForCandidate(candidate, page, spec, settings, fromCache);
+    } catch (err) {
+      result = {
+        id: candidate.id,
+        url: page.finalUrl || candidate.url,
+        canonicalUrl: candidate.canonicalUrl,
+        store: page.store || candidate.store,
+        title: (typeof page.title === 'string' && page.title) || candidate.title,
+        bucket: 'unverified',
+        advertisedPrice: candidate.advertisedPrice,
+        verifiedItemPrice: null,
+        shippingPrice: null,
+        verifiedTotalPrice: null,
+        priceDelta: null,
+        currency: 'USD',
+        selectedVariant: null,
+        availableVariantsCount: 0,
+        condition: 'unknown',
+        isAuction: false,
+        inStock: false,
+        reason: `Could not evaluate listing: ${(err as Error).message || 'unexpected error'}`,
+        extractor: page.extractor,
+        fromCache,
+        usedLlm: false,
+        verifiedAt: new Date().toISOString(),
+      };
+    }
     completed++;
     sendToTab(tabId, {
       type: 'JOB_RESULT',

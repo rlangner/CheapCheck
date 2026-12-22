@@ -516,20 +516,21 @@ async function runVerification(
     }
 
     if (!page) {
-      // Mobile Facebook Bloks tiles have no direct href — evaluate the tile's title & price directly
-      if (cand.url.startsWith('fb-tile://')) {
+      // Mobile Facebook Bloks tiles & Google Shopping udm=28 cards have no direct external href — evaluate directly
+      if (cand.url.startsWith('fb-tile://') || cand.url.startsWith('gshop-card://')) {
         page = {
           url: window.location.href,
           finalUrl: window.location.href,
-          store: 'Facebook Marketplace',
-          extractor: 'facebook',
+          store: cand.store,
+          extractor: cand.url.startsWith('fb-tile://') ? 'facebook' : 'generic',
           status: 'ok',
           title: cand.title,
           description: cand.title,
           basePrice: cand.advertisedPrice,
           currency: 'USD',
           shippingPrice: cand.shippingPrice,
-          condition: 'unknown',
+          shippingNote: cand.shippingText,
+          condition: detectConditionFromText(cand.conditionText || cand.title),
           isAuction: false,
           inStock: true,
           variants: [],
@@ -840,7 +841,8 @@ function renderProductPageUi(): void {
 
 function renderSearchUi(): void {
   const isGoogle = window.location.hostname.toLowerCase().includes('google.');
-  if (scannedCards.length === 0 && isGoogle) {
+  const isGoogleShopping = isGoogle && /[?&](?:udm=28|tbm=shop)\b/i.test(window.location.search);
+  if (scannedCards.length === 0 && isGoogle && !isGoogleShopping) {
     removeRoot();
     return;
   }
@@ -957,7 +959,7 @@ function renderSearchUi(): void {
                     ${cond ? `<span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:#1e293b;color:#94a3b8;">${cond}</span>` : ''}
                   </div>
                   ${
-                    r.canonicalUrl.startsWith('fb-tile://')
+                    r.canonicalUrl.startsWith('fb-tile://') || r.canonicalUrl.startsWith('gshop-card://')
                       ? `<button style="${S.btnPrimary}" data-fb-open="${esc(r.canonicalUrl)}">View</button>`
                       : `<a style="${S.openLink}" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
                   }
@@ -1030,7 +1032,7 @@ function renderSearchUi(): void {
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                     <span><strong>${esc(r.store)}</strong> · ${formatMoney(r.advertisedPrice ?? r.verifiedTotalPrice, r.currency)}</span>
                     ${
-                    r.canonicalUrl.startsWith('fb-tile://')
+                    r.canonicalUrl.startsWith('fb-tile://') || r.canonicalUrl.startsWith('gshop-card://')
                       ? `<button style="${S.btnPrimary}" data-fb-open="${esc(r.canonicalUrl)}">View</button>`
                       : `<a style="${S.openLink}" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
                   }

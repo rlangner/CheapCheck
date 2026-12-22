@@ -176,7 +176,7 @@ export function scanSearchPage(doc: Document, pageUrl: string, spec: QuerySpec):
     return scanMercariSearch(doc, spec);
   }
   if (host.includes('google.')) {
-    return scanGoogleSearch(doc, spec);
+    return scanGoogleSearch(doc, spec, pageUrl);
   }
   return [];
 }
@@ -757,23 +757,60 @@ function scanEbaySearch(doc: Document, spec: QuerySpec): ScannedCard[] {
   return out;
 }
 
-function scanGoogleSearch(doc: Document, spec: QuerySpec): ScannedCard[] {
+function scanGoogleSearch(doc: Document, spec: QuerySpec, pageUrl = ''): ScannedCard[] {
   const seen = new Set<string>();
   const out: ScannedCard[] = [];
+  const isShoppingTab = /[?&](?:udm=28|tbm=shop)\b/i.test(pageUrl);
 
-  // Scan both Google Shopping product tiles and standard organic search results
+  const getCleanGoogleLines = (el: HTMLElement): string[] => {
+    const lines: string[] = [];
+    const blockTags = new Set(['DIV', 'P', 'LI', 'BR', 'H1', 'H2', 'H3', 'H4', 'ARTICLE', 'SECTION']);
+    let buf = '';
+    const flush = () => {
+      const cleaned = buf.replace(/\s+/g, ' ').trim();
+      if (cleaned) lines.push(cleaned);
+      buf = '';
+    };
+    const walk = (node: Node) => {
+      if (node.nodeType === 3) {
+        buf += node.textContent || '';
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const elem = node as HTMLElement;
+      if (
+        elem.id === 'cheapcheck-ios-root' ||
+        elem.id === 'cheapcheck-ext-root' ||
+        elem.hasAttribute('data-cc-ios-badge') ||
+        elem.hasAttribute('data-cheapcheck-badge')
+      ) {
+        return;
+      }
+      const isBlock = blockTags.has(elem.tagName);
+      if (isBlock) flush();
+      for (const child of Array.from(elem.childNodes)) walk(child);
+      if (isBlock) flush();
+    };
+    walk(el);
+    flush();
+    return lines;
+  };
+
+  // Pass 1: Standard organic search results, Google Shopping merchant links (including googleadservices.com),
+  // and merchant links inside Google Shopping's product comparison drawer.
   const anchors = Array.from(doc.querySelectorAll<HTMLAnchorElement>('a[href]'));
   for (const a of anchors) {
+    if (a.closest('#cheapcheck-ext-root, #cheapcheck-ios-root')) continue;
     const rawHref = unwrapRedirectUrl(a.href);
     if (!rawHref || isNonRetailUrl(rawHref)) continue;
 
     const container =
       (a.closest(
-        '.sh-dgr__content, .sh-dlr__list-result, .pla-unit, .cu-container, .mnr-c, .MjjYud, div.g, [data-docid], [data-hveid], div[role="listitem"]'
+        '[data-cid], [data-oid], [class*="sh-dgr__content"], [class*="sh-dgr__grid-result"], .sh-dgr__content, .sh-dlr__list-result, .sh-np__click-target, .pla-unit, .cu-container, .mnr-c, .MjjYud, div.g, [data-docid], [data-hveid], div[role="listitem"]'
       ) as HTMLElement | null) || a.parentElement;
     if (!container) continue;
 
-    const containerText = (container.textContent || '').replace(/\s+/g, ' ');
+    const containerText = getCleanGoogleLines(container).join(' ');
     const { price, isRange } = extractFirstDollarPrice(containerText);
 
     // Only pick up links that are known retail/marketplace product URLs OR shopping tiles showing a $ price
@@ -784,8 +821,12 @@ function scanGoogleSearch(doc: Document, spec: QuerySpec): ScannedCard[] {
     if (seen.has(canon)) continue;
 
     const title =
-      container.querySelector('h3, h4, .tAxDx, .Xjkr3b, [role="heading"]')?.textContent?.trim() ||
+      container
+        .querySelector('h3, h4, .tAxDx, .Xjkr3b, .sh-np__product-title, [role="heading"]')
+        ?.textContent?.trim() ||
+      a.getAttribute('aria-label')?.trim() ||
       a.textContent?.trim() ||
+      container.querySelector('img')?.getAttribute('alt')?.trim() ||
       '';
     if (!title || title.length < 4) continue;
 
@@ -808,6 +849,150 @@ function scanGoogleSearch(doc: Document, spec: QuerySpec): ScannedCard[] {
         triageReason: triage.reason,
       },
     });
+  }
+
+  // Pass 2: Google Shopping udm=28 / tbm=shop product grid cards that open Google's inline product drawer
+  // instead of exposing a direct external <a href> on the card itself.
+  const hasShoppingGridMarkers =
+    isShoppingTab ||
+    Boolean(doc.querySelector('[data-cid], [data-oid], [class*="sh-dgr"], .sh-np__click-target'));
+
+  if (hasShoppingGridMarkers) {
+    const explicitCards = Array.from(
+      doc.querySelectorAll<HTMLElement>(
+        '[data-cid], [data-oid], [data-docid], [class*="sh-dgr__content"], [class*="sh-dgr__grid-result"], .sh-np__click-target, .pla-unit'
+      )
+    );
+    const fallbackCards =
+      explicitCards.length < 3 && isShoppingTab
+        ? Array.from(
+            doc.querySelectorAll<HTMLElement>(
+              'div[role="button"], a[href*="/shopping/"], [role="listitem"], [jsaction*="click"]'
+            )
+          )
+        : [];
+
+    const candidateEls = [...explicitCards, ...fallbackCards];
+    for (const card of candidateEls) {
+      if (card.id === 'cheapcheck-ext-root' || card.closest('#cheapcheck-ext-root, #cheapcheck-ios-root')) {
+        continue;
+      }
+      if (card.closest('[data-cheapcheck-badge], [data-cc-ios-badge]')) continue;
+      if (out.some((existing) => existing.element === card || existing.element.contains(card) || card.contains(existing.element))) {
+        continue;
+      }
+
+      const imgs = card.querySelectorAll('img');
+      if (imgs.length === 0 || imgs.length > 4) continue;
+
+      const lines = getCleanGoogleLines(card);
+      const joined = lines.join(' ');
+      if (joined.length < 8 || joined.length > 500) continue;
+
+      const { price, isRange } = extractFirstDollarPrice(joined);
+      if (price === null) continue;
+
+      // Check if an unwrap-able external merchant link exists inside this card
+      let externalUrl: string | null = null;
+      for (const a of Array.from(card.querySelectorAll<HTMLAnchorElement>('a[href]'))) {
+        const unwrapped = unwrapRedirectUrl(a.href);
+        if (unwrapped && !isNonRetailUrl(unwrapped)) {
+          externalUrl = unwrapped;
+          break;
+        }
+      }
+
+      const isPriceOrMeta = (l: string): boolean =>
+        /^(?:US\s*)?\$[\d,]+(?:\.\d{2})?(?:\s*[-–+].*)?$/i.test(l) ||
+        /^(?:free\s+(?:shipping|delivery)|used|refurbished|pre-owned|new|sponsored|ad|nearby|in\s+stock|compare\s+prices?|shop\s+now|save\s+\$[\d,]+|\d+(?:\.\d+)?\s*(?:★|\(\d+\)|reviews?)|(?:\+\$?[\d,.]+\s*(?:shipping|delivery|tax)))$/i.test(
+          l
+        );
+
+      const headingTitle =
+        card
+          .querySelector(
+            'h3, h4, [role="heading"], .tAxDx, .Xjkr3b, .sh-np__product-title, [class*="title" i]'
+          )
+          ?.textContent?.replace(/\s+/g, ' ')
+          .trim() || '';
+      const imgAlt = (imgs[0]?.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+      const nonMetaLines = lines.filter((l) => l.length >= 6 && !isPriceOrMeta(l));
+      const longestLine = [...nonMetaLines].sort((a, b) => b.length - a.length)[0] || '';
+      const title =
+        headingTitle.length >= 6
+          ? headingTitle
+          : longestLine.length >= imgAlt.length
+            ? longestLine
+            : imgAlt;
+      if (!title || title.length < 4) continue;
+
+      const storeLabel =
+        card
+          .querySelector('.aULzU, .E5ocAb, .IuHnof, .sh-np__seller-container, [class*="merchant" i]')
+          ?.textContent?.replace(/\s+/g, ' ')
+          .trim() ||
+        (externalUrl ? extractStoreName(externalUrl) : 'Google Shopping');
+
+      let url: string;
+      let canon: string;
+      if (externalUrl) {
+        url = externalUrl;
+        canon = canonicalizeUrl(externalUrl);
+      } else {
+        const existingId = card.getAttribute('data-cc-tile-id');
+        if (existingId && existingId.startsWith('gshop-card://')) {
+          canon = existingId;
+        } else {
+          const cid = card.getAttribute('data-cid') || card.getAttribute('data-oid') || card.getAttribute('data-docid');
+          const slug =
+            title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 44) || 'item';
+          const baseKey = cid
+            ? `gshop-card://${cid}`
+            : `gshop-card://${slug}-${Math.round(price * 100)}`;
+          let uniqueKey = baseKey;
+          let n = 2;
+          while (seen.has(uniqueKey)) {
+            uniqueKey = `${baseKey}-${n++}`;
+          }
+          canon = uniqueKey;
+          card.setAttribute('data-cc-tile-id', canon);
+        }
+        url = canon;
+      }
+
+      if (seen.has(canon)) continue;
+      seen.add(canon);
+
+      const condText = /\b(?:refurbished|renewed)\b/i.test(joined)
+        ? 'Refurbished'
+        : /\b(?:used|pre-owned)\b/i.test(joined)
+          ? 'Used'
+          : undefined;
+      const triage = triageSearchCard({ title, isAuction: false, conditionText: condText }, spec);
+
+      out.push({
+        element: card,
+        candidate: {
+          id: canon,
+          url,
+          canonicalUrl: canon,
+          title: title.slice(0, 180),
+          store: storeLabel.slice(0, 40),
+          advertisedPrice: price,
+          shippingPrice: /free\s+(?:shipping|delivery)/i.test(joined) ? 0 : null,
+          shippingText: /free\s+(?:shipping|delivery)/i.test(joined) ? 'Free shipping' : undefined,
+          conditionText: condText,
+          isAuction: false,
+          isPriceRange: isRange,
+          triageStatus: triage.status,
+          triageReason: triage.reason,
+        },
+      });
+    }
   }
 
   return out;

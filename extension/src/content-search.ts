@@ -272,7 +272,11 @@ function getSortedResults(): {
 }
 
 function renderOverlay(): void {
-  if (scannedCards.length === 0) {
+  const isGoogleShopping =
+    window.location.hostname.toLowerCase().includes('google.') &&
+    /[?&](?:udm=28|tbm=shop)\b/i.test(window.location.search);
+
+  if (scannedCards.length === 0 && !isGoogleShopping) {
     const existing = document.getElementById(HOST_ROOT_ID);
     if (existing) existing.remove();
     shadowRoot = null;
@@ -280,6 +284,26 @@ function renderOverlay(): void {
   }
 
   const root = ensureShadowRoot();
+  if (scannedCards.length === 0) {
+    root.innerHTML = `
+      <style>
+        * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif; }
+        .bar { display: flex; align-items: center; gap: 8px; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 999px; padding: 8px 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.45); font-size: 12px; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
+        .btn { border: 1px solid #334155; background: #1e293b; color: #f8fafc; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer; }
+        .btn-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+      </style>
+      <div class="bar">
+        <span class="dot"></span>
+        <span>CheapCheck · 0 cards</span>
+        <button class="btn btn-primary" id="cc-rescan-empty">Rescan</button>
+      </div>
+    `;
+    root.getElementById('cc-rescan-empty')?.addEventListener('click', () => {
+      void initializeScan();
+    });
+    return;
+  }
   const maxVerify = settingsCache?.maxVerifyCount ?? 20;
   const okCount = scannedCards.filter((s) => s.candidate.triageStatus === 'ok').length;
   const baitCount = scannedCards.length - okCount;
@@ -447,7 +471,11 @@ function renderOverlay(): void {
                       ${escapeHtml(r.selectedVariant || 'Standard listing')}
                     </td>
                     <td style="text-align:right;white-space:nowrap;">
-                      <a class="link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>
+                      ${
+                        r.url.startsWith('gshop-card://') || r.url.startsWith('fb-tile://')
+                          ? `<button class="btn btn-primary" data-card-open="${escapeHtml(r.canonicalUrl)}">View</button>`
+                          : `<a class="link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
+                      }
                     </td>
                   </tr>
                   ${
@@ -522,7 +550,11 @@ function renderOverlay(): void {
                       <div>${escapeHtml(r.title.slice(0, 80))}</div>
                       <div style="color:#fca5a5;font-size:11px;">${escapeHtml(r.reason)}</div>
                     </td>
-                    <td style="text-align:right;"><a class="link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a></td>
+                    <td style="text-align:right;">${
+                      r.url.startsWith('gshop-card://') || r.url.startsWith('fb-tile://')
+                        ? `<button class="btn" data-card-open="${escapeHtml(r.canonicalUrl)}">View</button>`
+                        : `<a class="link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
+                    }</td>
                   </tr>`
                 )
                 .join('')}</tbody></table>`
@@ -699,6 +731,22 @@ function renderOverlay(): void {
       const found = scannedCards.find((s) => s.candidate.canonicalUrl === canon);
       if (found) {
         void startVerification([found.candidate], true);
+      }
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>('[data-card-open]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const canon = btn.dataset.cardOpen || '';
+      const found = scannedCards.find((s) => s.candidate.canonicalUrl === canon);
+      if (found) {
+        drawerOpen = false;
+        renderOverlay();
+        found.element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const clickTarget =
+          found.element.querySelector<HTMLElement>('a[href], img, [role="button"]') || found.element;
+        window.setTimeout(() => clickTarget.click(), 180);
       }
     });
   });

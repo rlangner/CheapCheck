@@ -1,11 +1,12 @@
 // ==UserScript==
-// @name         CheapCheck iOS v1.0.13
+// @name         CheapCheck iOS v1.0.16
 // @namespace    https://local.cheapcheck.app/
-// @version      1.0.13
+// @version      1.0.16
 // @description  Exposes bait-and-switch variant prices, accessories, sold items, and auctions on Google, AliExpress, eBay, Facebook Marketplace, and Mercari in iOS Safari.
 // @author       CheapCheck
 // @match        https://www.google.com/search*
 // @match        https://google.com/search*
+// @match        https://shopping.google.com/*
 // @match        https://*.aliexpress.us/*
 // @match        https://aliexpress.us/*
 // @match        https://*.aliexpress.com/*
@@ -1256,18 +1257,25 @@
     return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
   function unwrapRedirectUrl(rawUrl) {
-    try {
-      const u = new URL(rawUrl);
-      if ((u.hostname === "www.google.com" || u.hostname === "google.com") && (u.pathname === "/url" || u.pathname === "/aclk")) {
-        const target = u.searchParams.get("q") || u.searchParams.get("url") || u.searchParams.get("adurl");
-        if (target && (target.startsWith("http://") || target.startsWith("https://"))) {
-          return target;
+    let current = rawUrl;
+    for (let hop = 0; hop < 3; hop++) {
+      try {
+        const u = new URL(current);
+        const host = u.hostname.toLowerCase();
+        const isGoogleRedirect = (host === "www.google.com" || host === "google.com" || host.endsWith(".google.com")) && (u.pathname === "/url" || u.pathname === "/aclk" || u.pathname.startsWith("/pagead/aclk")) || (host === "www.googleadservices.com" || host === "googleadservices.com") && u.pathname.includes("aclk");
+        if (isGoogleRedirect) {
+          const target = u.searchParams.get("adurl") || u.searchParams.get("q") || u.searchParams.get("url") || u.searchParams.get("ds_dest_url");
+          if (target && (target.startsWith("http://") || target.startsWith("https://"))) {
+            current = target;
+            continue;
+          }
         }
+        return current;
+      } catch {
+        return current;
       }
-      return rawUrl;
-    } catch {
-      return rawUrl;
     }
+    return current;
   }
   function canonicalizeUrl(rawUrl) {
     const unwrapped = unwrapRedirectUrl(rawUrl.trim());
@@ -1344,8 +1352,11 @@
     const val = Number.parseFloat(match[1].replace(/,/g, ""));
     return Number.isFinite(val) && val >= 0 ? Math.round(val * 100) / 100 : null;
   }
+  function asStr(val) {
+    return typeof val === "string" ? val : val == null ? "" : String(val);
+  }
   function detectConditionFromText(text) {
-    const lower = text.toLowerCase();
+    const lower = asStr(text).toLowerCase();
     if (/\bfor\s+parts\b|\bnot\s+working\b|\bbroken\b|\bdefective\b|\bas[\s-]is\b|\bdead\b/.test(lower)) {
       return "for_parts";
     }
@@ -1357,8 +1368,29 @@
     return "unknown";
   }
   var MODEL_SUFFIX_WORDS = /* @__PURE__ */ new Set(["ti", "super", "xt", "xtx", "gre", "pro", "ultra", "max", "fe"]);
+  var VERSION_PREFIX_WORDS = /* @__PURE__ */ new Set(["gen", "mark", "mk", "rev", "series", "ver", "version"]);
+  function normalizeCompoundToken(raw) {
+    const s = raw.replace(/\s+/g, " ").trim();
+    const genMatch = s.match(/^gen(?:eration)?\s*-?\s*([1-9])$/i);
+    if (genMatch) return `Gen ${genMatch[1]}`;
+    const ordGenMatch = s.match(/^([1-9])(?:st|nd|rd|th)\s+gen(?:eration)?$/i);
+    if (ordGenMatch) return `Gen ${ordGenMatch[1]}`;
+    const appleJoined = s.match(/^(m[1-9])\s*-?\s*(pro|max|ultra)$/i);
+    if (appleJoined) {
+      const suf = appleJoined[2].charAt(0).toUpperCase() + appleJoined[2].slice(1).toLowerCase();
+      return `${appleJoined[1].toUpperCase()} ${suf}`;
+    }
+    const capMatch = s.match(/^(\d+)\s*(gb|tb|mb)$/i);
+    if (capMatch) return `${capMatch[1]}${capMatch[2].toUpperCase()}`;
+    const tiMatch = s.match(/^(\d{3,4})\s*-?\s*(ti|super|xt|xtx|gre)$/i);
+    if (tiMatch) {
+      const suf = tiMatch[2].toLowerCase() === "ti" ? "Ti" : tiMatch[2].toUpperCase();
+      return `${tiMatch[1]}${suf}`;
+    }
+    return s;
+  }
   function parseQueryToSpec(rawQuery) {
-    const cleaned = rawQuery.trim();
+    const cleaned = rawQuery.replace(/[“”]/g, '"').trim();
     const lower = cleaned.toLowerCase();
     let preferredCondition = "any";
     if (/\bbrand\s+new\b|\bnew\s+only\b|\bsealed\b/i.test(cleaned)) {
@@ -1384,11 +1416,45 @@
       "graphics",
       "video"
     ]);
-    const rawTokens = cleaned.split(/[\s,/]+/).map((t) => t.trim()).filter((t) => t.length >= 2 && !stopWords.has(t.toLowerCase()));
+    const userExclusions = [];
+    const quotedPhrases = [];
+    let remainder = cleaned.replace(/(?:^|\s)-"([^"]+)"/g, (_m, phrase) => {
+      const norm = normalizeCompoundToken(phrase);
+      if (norm.length >= 2) userExclusions.push(norm);
+      return " ";
+    });
+    remainder = remainder.replace(/(?:^|\s)-([a-z0-9][a-z0-9-]*)/gi, (_m, word) => {
+      const norm = normalizeCompoundToken(word);
+      if (norm.length >= 2) userExclusions.push(norm);
+      return " ";
+    });
+    remainder = remainder.replace(/"([^"]+)"/g, (_m, phrase) => {
+      const norm = normalizeCompoundToken(phrase);
+      if (norm.length >= 2 && !stopWords.has(norm.toLowerCase())) {
+        quotedPhrases.push(norm);
+      }
+      return " ";
+    });
+    const rawTokens = remainder.replace(/["]/g, " ").split(/[\s,/]+/).map((t) => t.trim()).filter((t) => t.length >= 1 && !stopWords.has(t.toLowerCase()));
     const merged = [];
     for (let i = 0; i < rawTokens.length; i++) {
       const cur = rawTokens[i];
       const next = rawTokens[i + 1];
+      if (next && VERSION_PREFIX_WORDS.has(cur.toLowerCase()) && /^[1-9]$/.test(next)) {
+        if (cur.toLowerCase() === "gen") {
+          merged.push(`Gen ${next}`);
+        } else {
+          const prefix = cur.charAt(0).toUpperCase() + cur.slice(1).toLowerCase();
+          merged.push(`${prefix} ${next}`);
+        }
+        i++;
+        continue;
+      }
+      if (next && /^([1-9])(?:st|nd|rd|th)$/i.test(cur) && /^gen(?:eration)?$/i.test(next)) {
+        merged.push(`Gen ${cur[0]}`);
+        i++;
+        continue;
+      }
       if (next && /^(?:\d{3,4}|m[1-9])$/i.test(cur) && MODEL_SUFFIX_WORDS.has(next.toLowerCase())) {
         const base = /^m[1-9]$/i.test(cur) ? cur.toUpperCase() : cur;
         const sufLower = next.toLowerCase();
@@ -1397,27 +1463,12 @@
         i++;
         continue;
       }
-      const appleChipJoined = cur.match(/^(m[1-9])(pro|max|ultra)$/i);
-      if (appleChipJoined) {
-        const suf = appleChipJoined[2].charAt(0).toUpperCase() + appleChipJoined[2].slice(1).toLowerCase();
-        merged.push(`${appleChipJoined[1].toUpperCase()} ${suf}`);
-        continue;
-      }
-      const capMatch = cur.match(/^(\d+)(gb|tb|mb)$/i);
-      if (capMatch) {
-        merged.push(`${capMatch[1]}${capMatch[2].toUpperCase()}`);
-        continue;
-      }
-      const tiMatch = cur.match(/^(\d{3,4})(ti|super|xt|xtx|gre)$/i);
-      if (tiMatch) {
-        const suf = tiMatch[2].toLowerCase() === "ti" ? "Ti" : tiMatch[2].toUpperCase();
-        merged.push(`${tiMatch[1]}${suf}`);
-        continue;
-      }
-      merged.push(cur);
+      if (cur.length < 2) continue;
+      merged.push(normalizeCompoundToken(cur));
     }
-    const mustMatch = Array.from(new Set(merged)).slice(0, 6);
-    const excludeTerms = [...DEFAULT_BAIT_EXCLUSIONS];
+    const combinedMust = [...merged, ...quotedPhrases];
+    const mustMatch = Array.from(new Set(combinedMust)).slice(0, 8);
+    const excludeTerms = [...userExclusions, ...DEFAULT_BAIT_EXCLUSIONS];
     const gbMatch = lower.match(/\b(\d+)\s*gb\b/);
     if (gbMatch) {
       const wantedGb = Number.parseInt(gbMatch[1], 10);
@@ -1435,51 +1486,62 @@
     }
     return {
       rawQuery: cleaned,
-      mustMatch: mustMatch.length > 0 ? mustMatch : cleaned ? [cleaned] : [],
+      mustMatch: mustMatch.length > 0 ? mustMatch : cleaned ? [cleaned.replace(/"/g, "").trim()] : [],
       excludeTerms: Array.from(new Set(excludeTerms)),
       preferredCondition
     };
   }
   function textContainsTerm(haystack, term) {
-    const cleanTerm = term.trim();
-    if (!cleanTerm) return false;
+    const safeHaystack = asStr(haystack);
+    const cleanTerm = asStr(term).replace(/^["“”]+|["“”]+$/g, "").trim();
+    if (!safeHaystack || !cleanTerm) return false;
+    const genMatch = cleanTerm.match(/^gen(?:eration)?\s*-?\s*([1-9])$/i);
+    if (genMatch) {
+      const n = genMatch[1];
+      const ord = n === "1" ? "1st" : n === "2" ? "2nd" : n === "3" ? "3rd" : `${n}th`;
+      const re2 = new RegExp(
+        `(?:^|[^a-z0-9])(?:gen(?:eration)?\\s*-?\\s*${n}|${ord}\\s+gen(?:eration)?|g${n})(?![a-z0-9])`,
+        "i"
+      );
+      return re2.test(safeHaystack);
+    }
     const capMatch = cleanTerm.match(/^(\d+)\s*(gb|tb|mb|w|v|mm|hz)$/i);
     if (capMatch) {
       const num = escapeRegex(capMatch[1]);
       const unit = capMatch[2].toLowerCase();
       if (unit === "gb") {
         const re3 = new RegExp(`(?:^|[^a-z0-9])${num}\\s*(?:gb|g)(?![a-z])`, "i");
-        if (re3.test(haystack)) return true;
+        if (re3.test(safeHaystack)) return true;
         const comboRe = new RegExp(
           `(?:^|[^a-z0-9])${num}\\s*[+/]\\s*(?:\\d+\\s*(?:tb|t|gb|g))(?![a-z])`,
           "i"
         );
-        return comboRe.test(haystack);
+        return comboRe.test(safeHaystack);
       }
       if (unit === "tb") {
         const re3 = new RegExp(`(?:^|[^a-z0-9])${num}\\s*(?:tb|t)(?![a-z])`, "i");
-        if (re3.test(haystack)) return true;
+        if (re3.test(safeHaystack)) return true;
         if (capMatch[1] === "1") {
-          return /(?:^|[^a-z0-9])(?:1000|1024)\s*(?:gb|g)(?![a-z])/i.test(haystack);
+          return /(?:^|[^a-z0-9])(?:1000|1024)\s*(?:gb|g)(?![a-z])/i.test(safeHaystack);
         }
         if (capMatch[1] === "2") {
-          return /(?:^|[^a-z0-9])(?:2000|2048)\s*(?:gb|g)(?![a-z])/i.test(haystack);
+          return /(?:^|[^a-z0-9])(?:2000|2048)\s*(?:gb|g)(?![a-z])/i.test(safeHaystack);
         }
         return false;
       }
       const re2 = new RegExp(`(?:^|[^a-z0-9])${num}\\s*${escapeRegex(unit)}(?![a-z])`, "i");
-      return re2.test(haystack);
+      return re2.test(safeHaystack);
     }
     const lowerTerm = cleanTerm.toLowerCase();
     if (lowerTerm === "apple" && /\b(?:apple|macbook|mac\s*studio|mac\s*mini|mac\s*pro|imac|ipad|iphone|airpods)\b/i.test(
-      haystack
+      safeHaystack
     )) {
       return true;
     }
-    if (lowerTerm === "nvidia" && /\b(?:nvidia|geforce|rtx|gtx|quadro|tesla)\b/i.test(haystack)) {
+    if (lowerTerm === "nvidia" && /\b(?:nvidia|geforce|rtx|gtx|quadro|tesla)\b/i.test(safeHaystack)) {
       return true;
     }
-    if (lowerTerm === "amd" && /\b(?:amd|radeon|ryzen|instinct|epyc)\b/i.test(haystack)) {
+    if (lowerTerm === "amd" && /\b(?:amd|radeon|ryzen|instinct|epyc)\b/i.test(safeHaystack)) {
       return true;
     }
     if (/^m[1-9]$/i.test(cleanTerm)) {
@@ -1488,7 +1550,7 @@
         `(?:^|[^a-z0-9])${base}(?:(?=\\s*-?(?:pro|max|ultra)\\b)|(?![a-z0-9]))`,
         "i"
       );
-      return re2.test(haystack);
+      return re2.test(safeHaystack);
     }
     const modelSuffixMatch = cleanTerm.match(
       /^([a-z]{0,4}\d{1,4})\s*-?\s*(ti|super|xt|xtx|gre|pro|ultra|max|fe)$/i
@@ -1497,20 +1559,22 @@
       const base = escapeRegex(modelSuffixMatch[1]);
       const suf = escapeRegex(modelSuffixMatch[2]);
       const re2 = new RegExp(`(?:^|[^a-z0-9])${base}\\s*-?\\s*${suf}(?![a-z0-9])`, "i");
-      return re2.test(haystack);
+      return re2.test(safeHaystack);
     }
     const prefixNumMatch = cleanTerm.match(/^([a-z]{2,4})\s*-?\s*(\d{2,4})$/i);
     if (prefixNumMatch) {
       const prefix = escapeRegex(prefixNumMatch[1]);
       const num = escapeRegex(prefixNumMatch[2]);
       const re2 = new RegExp(`(?:^|[^a-z0-9])${prefix}\\s*-?\\s*${num}(?![a-z0-9])`, "i");
-      return re2.test(haystack);
+      return re2.test(safeHaystack);
     }
     const parts = cleanTerm.split(/\s+/).map(escapeRegex);
     const re = new RegExp(`(?:^|[^a-z0-9])${parts.join("[\\s-]+")}(?![a-z0-9])`, "i");
-    return re.test(haystack);
+    return re.test(safeHaystack);
   }
   function extractModelSignatures(text) {
+    const safeText = asStr(text);
+    if (!safeText) return [];
     const found = /* @__PURE__ */ new Set();
     const patterns = [
       // Branded GPU models: RTX 3080 Ti, GTX 1660 Super, RX 580, RX 6800 XT, RX580, MI50, MI100, Arc A770
@@ -1520,13 +1584,13 @@
       // Apple Silicon chips: M1, M1 Pro, M1 Max, M1 Ultra, M2 Max, M3 Pro, M4 Max (spaced or joined like M1Max)
       /(?:^|[^a-z0-9])(m[1-9])(?:\s*-?\s*(pro|max|ultra))?(?![a-z0-9])/gi
     ];
-    for (const m of text.matchAll(patterns[0])) {
+    for (const m of safeText.matchAll(patterns[0])) {
       const series = m[1].toLowerCase();
       const num = m[2].toLowerCase();
       const suf = (m[3] || "").toLowerCase().replace(/\s+/g, "");
       found.add(`${series}${num}${suf}`);
     }
-    for (const m of text.matchAll(patterns[1])) {
+    for (const m of safeText.matchAll(patterns[1])) {
       const num = m[1].toLowerCase();
       const suf = (m[2] || "").toLowerCase().replace(/\s+/g, "");
       const sig = `${num}${suf}`;
@@ -1535,7 +1599,7 @@
         found.add(sig);
       }
     }
-    for (const m of text.matchAll(patterns[2])) {
+    for (const m of safeText.matchAll(patterns[2])) {
       const chip = m[1].toLowerCase();
       const suf = (m[2] || "").toLowerCase();
       found.add(`${chip}${suf}`);
@@ -1569,32 +1633,63 @@
     }
     return null;
   }
+  function extractProductGenerations(text) {
+    const safeText = asStr(text);
+    if (!safeText) return [];
+    const found = /* @__PURE__ */ new Set();
+    for (const m of safeText.matchAll(/(?:^|[^a-z0-9])gen(?:eration)?\s*-?\s*([1-9])(?![a-z0-9])/gi)) {
+      found.add(`gen ${m[1]}`);
+    }
+    for (const m of safeText.matchAll(
+      /(?:^|[^a-z0-9])([1-9])(?:st|nd|rd|th)\s+gen(?:eration)?(?![a-z0-9])/gi
+    )) {
+      found.add(`gen ${m[1]}`);
+    }
+    return Array.from(found);
+  }
+  function findConflictingGeneration(text, spec) {
+    const wantedGens = extractProductGenerations(spec.mustMatch.join(" "));
+    if (wantedGens.length === 0) return null;
+    const textGens = extractProductGenerations(text);
+    if (textGens.length === 0) return null;
+    const hasWanted = textGens.some((g2) => wantedGens.includes(g2));
+    const conflicting = textGens.find((g2) => !wantedGens.includes(g2));
+    if (!hasWanted && conflicting) {
+      return conflicting.toUpperCase();
+    }
+    return null;
+  }
   function getDistinguishingSpecTokens(spec) {
     return spec.mustMatch.filter((t) => /\d/.test(t));
   }
   function findAccessoryBaitHit(text) {
+    const safeText = asStr(text);
+    if (!safeText) return null;
     for (const rx of ACCESSORY_PATTERNS) {
-      const m = text.match(rx);
+      const m = safeText.match(rx);
       if (m) return m[0];
     }
     return null;
   }
   function stripComparisonSpam(text) {
-    return text.replace(
+    const safeText = asStr(text);
+    if (!safeText) return "";
+    return safeText.replace(
       /\b(?:compare(?:d)?\s+(?:to|with)|better\s+than|faster\s+than|similar\s+to|upgrade\s+from|alternative\s+to|not\s+(?:a|an)|instead\s+of)\b[^.;!\n]{0,90}/gi,
       " "
     );
   }
   function isGpuVramCapacityMention(text, capTerm) {
-    const m = capTerm.trim().match(/^(\d+)\s*(gb|g)$/i);
-    if (!m) return false;
+    const safeText = asStr(text);
+    const m = asStr(capTerm).trim().match(/^(\d+)\s*(gb|g)$/i);
+    if (!safeText || !m) return false;
     const num = escapeRegex(m[1]);
     const gpuCapRe = new RegExp(
       `(?:rtx|gtx|rx|geforce|radeon|quadro)\\s*[a-z]?\\d{3,4}(?:\\s*-?\\s*(?:ti|super|xt|xtx|m))?\\s*${num}\\s*(?:gb|g)(?![a-z0-9])`,
       "i"
     );
-    if (!gpuCapRe.test(text)) return false;
-    const stripped = text.replace(new RegExp(gpuCapRe.source, "gi"), " ");
+    if (!gpuCapRe.test(safeText)) return false;
+    const stripped = safeText.replace(new RegExp(gpuCapRe.source, "gi"), " ");
     return !textContainsTerm(stripped, capTerm);
   }
   function triageSearchCard(card, spec) {
@@ -1611,6 +1706,10 @@
     const conflict = findConflictingModel(card.title, spec);
     if (conflict) {
       return { status: "likely_bait", reason: `Wrong model (${conflict})` };
+    }
+    const genConflict = findConflictingGeneration(card.title, spec);
+    if (genConflict) {
+      return { status: "likely_bait", reason: `Wrong generation (${genConflict})` };
     }
     const keyTokens = getDistinguishingSpecTokens(spec);
     for (const token of keyTokens) {
@@ -1640,7 +1739,18 @@
     return { status: "ok" };
   }
   var GENERIC_PLACEHOLDER_VARIANT = /^(?:option|sku|variant|color)\s*#?\d+$/i;
-  function matchExtractedPage(page, spec) {
+  function matchExtractedPage(rawPage, spec) {
+    const page = {
+      ...rawPage,
+      title: asStr(rawPage?.title),
+      description: asStr(rawPage?.description),
+      specsText: rawPage?.specsText ? asStr(rawPage.specsText) : void 0,
+      variants: Array.isArray(rawPage?.variants) ? rawPage.variants.map((v) => ({
+        ...v,
+        label: asStr(v?.label),
+        attributes: v?.attributes && typeof v.attributes === "object" ? v.attributes : {}
+      })) : []
+    };
     const baseCond = page.condition;
     if (page.isAuction) {
       return {
@@ -1704,6 +1814,19 @@
         reason: `Rejected: listing is for ${titleModelConflict}, not ${spec.rawQuery}.`
       };
     }
+    const titleGenConflict = findConflictingGeneration(page.title, spec);
+    if (titleGenConflict) {
+      return {
+        matches: false,
+        confidence: "high",
+        selectedVariantId: null,
+        selectedVariantLabel: null,
+        verifiedItemPrice: page.basePrice,
+        shippingPrice: page.shippingPrice,
+        condition: baseCond,
+        reason: `Rejected: listing is ${titleGenConflict}, not ${spec.rawQuery}.`
+      };
+    }
     if (page.variants.length > 0) {
       const queryModelSigs = extractModelSignatures(`${spec.rawQuery} ${spec.mustMatch.join(" ")}`);
       const titleSigs = extractModelSignatures(page.title);
@@ -1747,6 +1870,12 @@
           const varConflict = findConflictingModel(variantText, spec);
           if (varConflict) {
             excludedBy = `wrong model ${varConflict}`;
+          }
+        }
+        if (!excludedBy) {
+          const varGenConflict = findConflictingGeneration(variantText, spec);
+          if (varGenConflict) {
+            excludedBy = `wrong generation ${varGenConflict}`;
           }
         }
         if (!excludedBy && wantsRtx && !/\brtx\b/i.test(variantText)) {
@@ -2145,7 +2274,7 @@
       return scanMercariSearch(doc, spec);
     }
     if (host.includes("google.")) {
-      return scanGoogleSearch(doc, spec);
+      return scanGoogleSearch(doc, spec, pageUrl);
     }
     return [];
   }
@@ -2570,24 +2699,54 @@
     }
     return out;
   }
-  function scanGoogleSearch(doc, spec) {
+  function scanGoogleSearch(doc, spec, pageUrl = "") {
     const seen = /* @__PURE__ */ new Set();
     const out = [];
+    const isShoppingTab = /[?&](?:udm=28|tbm=shop)\b/i.test(pageUrl);
+    const getCleanGoogleLines = (el) => {
+      const lines = [];
+      const blockTags = /* @__PURE__ */ new Set(["DIV", "P", "LI", "BR", "H1", "H2", "H3", "H4", "ARTICLE", "SECTION"]);
+      let buf = "";
+      const flush = () => {
+        const cleaned = buf.replace(/\s+/g, " ").trim();
+        if (cleaned) lines.push(cleaned);
+        buf = "";
+      };
+      const walk = (node) => {
+        if (node.nodeType === 3) {
+          buf += node.textContent || "";
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const elem = node;
+        if (elem.id === "cheapcheck-ios-root" || elem.id === "cheapcheck-ext-root" || elem.hasAttribute("data-cc-ios-badge") || elem.hasAttribute("data-cheapcheck-badge")) {
+          return;
+        }
+        const isBlock = blockTags.has(elem.tagName);
+        if (isBlock) flush();
+        for (const child of Array.from(elem.childNodes)) walk(child);
+        if (isBlock) flush();
+      };
+      walk(el);
+      flush();
+      return lines;
+    };
     const anchors = Array.from(doc.querySelectorAll("a[href]"));
     for (const a of anchors) {
+      if (a.closest("#cheapcheck-ext-root, #cheapcheck-ios-root")) continue;
       const rawHref = unwrapRedirectUrl(a.href);
       if (!rawHref || isNonRetailUrl(rawHref)) continue;
       const container = a.closest(
-        '.sh-dgr__content, .sh-dlr__list-result, .pla-unit, .cu-container, .mnr-c, .MjjYud, div.g, [data-docid], [data-hveid], div[role="listitem"]'
+        '[data-cid], [data-oid], [class*="sh-dgr__content"], [class*="sh-dgr__grid-result"], .sh-dgr__content, .sh-dlr__list-result, .sh-np__click-target, .pla-unit, .cu-container, .mnr-c, .MjjYud, div.g, [data-docid], [data-hveid], div[role="listitem"]'
       ) || a.parentElement;
       if (!container) continue;
-      const containerText = (container.textContent || "").replace(/\s+/g, " ");
+      const containerText = getCleanGoogleLines(container).join(" ");
       const { price, isRange } = extractFirstDollarPrice(containerText);
       const knownRetail = isKnownProductUrl(rawHref);
       if (!knownRetail && price === null) continue;
       const canon = canonicalizeUrl(rawHref);
       if (seen.has(canon)) continue;
-      const title = container.querySelector('h3, h4, .tAxDx, .Xjkr3b, [role="heading"]')?.textContent?.trim() || a.textContent?.trim() || "";
+      const title = container.querySelector('h3, h4, .tAxDx, .Xjkr3b, .sh-np__product-title, [role="heading"]')?.textContent?.trim() || a.getAttribute("aria-label")?.trim() || a.textContent?.trim() || container.querySelector("img")?.getAttribute("alt")?.trim() || "";
       if (!title || title.length < 4) continue;
       const triage = triageSearchCard({ title, isAuction: false }, spec);
       seen.add(canon);
@@ -2607,6 +2766,101 @@
           triageReason: triage.reason
         }
       });
+    }
+    const hasShoppingGridMarkers = isShoppingTab || Boolean(doc.querySelector('[data-cid], [data-oid], [class*="sh-dgr"], .sh-np__click-target'));
+    if (hasShoppingGridMarkers) {
+      const explicitCards = Array.from(
+        doc.querySelectorAll(
+          '[data-cid], [data-oid], [data-docid], [class*="sh-dgr__content"], [class*="sh-dgr__grid-result"], .sh-np__click-target, .pla-unit'
+        )
+      );
+      const fallbackCards = explicitCards.length < 3 && isShoppingTab ? Array.from(
+        doc.querySelectorAll(
+          'div[role="button"], a[href*="/shopping/"], [role="listitem"], [jsaction*="click"]'
+        )
+      ) : [];
+      const candidateEls = [...explicitCards, ...fallbackCards];
+      for (const card of candidateEls) {
+        if (card.id === "cheapcheck-ext-root" || card.closest("#cheapcheck-ext-root, #cheapcheck-ios-root")) {
+          continue;
+        }
+        if (card.closest("[data-cheapcheck-badge], [data-cc-ios-badge]")) continue;
+        if (out.some((existing) => existing.element === card || existing.element.contains(card) || card.contains(existing.element))) {
+          continue;
+        }
+        const imgs = card.querySelectorAll("img");
+        if (imgs.length === 0 || imgs.length > 4) continue;
+        const lines = getCleanGoogleLines(card);
+        const joined = lines.join(" ");
+        if (joined.length < 8 || joined.length > 500) continue;
+        const { price, isRange } = extractFirstDollarPrice(joined);
+        if (price === null) continue;
+        let externalUrl = null;
+        for (const a of Array.from(card.querySelectorAll("a[href]"))) {
+          const unwrapped = unwrapRedirectUrl(a.href);
+          if (unwrapped && !isNonRetailUrl(unwrapped)) {
+            externalUrl = unwrapped;
+            break;
+          }
+        }
+        const isPriceOrMeta = (l) => /^(?:US\s*)?\$[\d,]+(?:\.\d{2})?(?:\s*[-–+].*)?$/i.test(l) || /^(?:free\s+(?:shipping|delivery)|used|refurbished|pre-owned|new|sponsored|ad|nearby|in\s+stock|compare\s+prices?|shop\s+now|save\s+\$[\d,]+|\d+(?:\.\d+)?\s*(?:★|\(\d+\)|reviews?)|(?:\+\$?[\d,.]+\s*(?:shipping|delivery|tax)))$/i.test(
+          l
+        );
+        const headingTitle = card.querySelector(
+          'h3, h4, [role="heading"], .tAxDx, .Xjkr3b, .sh-np__product-title, [class*="title" i]'
+        )?.textContent?.replace(/\s+/g, " ").trim() || "";
+        const imgAlt = (imgs[0]?.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
+        const nonMetaLines = lines.filter((l) => l.length >= 6 && !isPriceOrMeta(l));
+        const longestLine = [...nonMetaLines].sort((a, b) => b.length - a.length)[0] || "";
+        const title = headingTitle.length >= 6 ? headingTitle : longestLine.length >= imgAlt.length ? longestLine : imgAlt;
+        if (!title || title.length < 4) continue;
+        const storeLabel = card.querySelector('.aULzU, .E5ocAb, .IuHnof, .sh-np__seller-container, [class*="merchant" i]')?.textContent?.replace(/\s+/g, " ").trim() || (externalUrl ? extractStoreName(externalUrl) : "Google Shopping");
+        let url;
+        let canon;
+        if (externalUrl) {
+          url = externalUrl;
+          canon = canonicalizeUrl(externalUrl);
+        } else {
+          const existingId = card.getAttribute("data-cc-tile-id");
+          if (existingId && existingId.startsWith("gshop-card://")) {
+            canon = existingId;
+          } else {
+            const cid = card.getAttribute("data-cid") || card.getAttribute("data-oid") || card.getAttribute("data-docid");
+            const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 44) || "item";
+            const baseKey = cid ? `gshop-card://${cid}` : `gshop-card://${slug}-${Math.round(price * 100)}`;
+            let uniqueKey = baseKey;
+            let n = 2;
+            while (seen.has(uniqueKey)) {
+              uniqueKey = `${baseKey}-${n++}`;
+            }
+            canon = uniqueKey;
+            card.setAttribute("data-cc-tile-id", canon);
+          }
+          url = canon;
+        }
+        if (seen.has(canon)) continue;
+        seen.add(canon);
+        const condText = /\b(?:refurbished|renewed)\b/i.test(joined) ? "Refurbished" : /\b(?:used|pre-owned)\b/i.test(joined) ? "Used" : void 0;
+        const triage = triageSearchCard({ title, isAuction: false, conditionText: condText }, spec);
+        out.push({
+          element: card,
+          candidate: {
+            id: canon,
+            url,
+            canonicalUrl: canon,
+            title: title.slice(0, 180),
+            store: storeLabel.slice(0, 40),
+            advertisedPrice: price,
+            shippingPrice: /free\s+(?:shipping|delivery)/i.test(joined) ? 0 : null,
+            shippingText: /free\s+(?:shipping|delivery)/i.test(joined) ? "Free shipping" : void 0,
+            conditionText: condText,
+            isAuction: false,
+            isPriceRange: isRange,
+            triageStatus: triage.status,
+            triageReason: triage.reason
+          }
+        });
+      }
     }
     return out;
   }
@@ -4266,19 +4520,20 @@
         if (page) fromCache = true;
       }
       if (!page) {
-        if (cand.url.startsWith("fb-tile://")) {
+        if (cand.url.startsWith("fb-tile://") || cand.url.startsWith("gshop-card://")) {
           page = {
             url: window.location.href,
             finalUrl: window.location.href,
-            store: "Facebook Marketplace",
-            extractor: "facebook",
+            store: cand.store,
+            extractor: cand.url.startsWith("fb-tile://") ? "facebook" : "generic",
             status: "ok",
             title: cand.title,
             description: cand.title,
             basePrice: cand.advertisedPrice,
             currency: "USD",
             shippingPrice: cand.shippingPrice,
-            condition: "unknown",
+            shippingNote: cand.shippingText,
+            condition: detectConditionFromText(cand.conditionText || cand.title),
             isAuction: false,
             inStock: true,
             variants: [],
@@ -4526,7 +4781,8 @@
   }
   function renderSearchUi() {
     const isGoogle = window.location.hostname.toLowerCase().includes("google.");
-    if (scannedCards.length === 0 && isGoogle) {
+    const isGoogleShopping = isGoogle && /[?&](?:udm=28|tbm=shop)\b/i.test(window.location.search);
+    if (scannedCards.length === 0 && isGoogle && !isGoogleShopping) {
       removeRoot();
       return;
     }
@@ -4613,7 +4869,7 @@
                     <strong style="font-size:12px;color:#e2e8f0;">${esc(r.store)}</strong>
                     ${cond ? `<span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:#1e293b;color:#94a3b8;">${cond}</span>` : ""}
                   </div>
-                  ${r.canonicalUrl.startsWith("fb-tile://") ? `<button style="${S.btnPrimary}" data-fb-open="${esc(r.canonicalUrl)}">View</button>` : `<a style="${S.openLink}" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open \u2197</a>`}
+                  ${r.canonicalUrl.startsWith("fb-tile://") || r.canonicalUrl.startsWith("gshop-card://") ? `<button style="${S.btnPrimary}" data-fb-open="${esc(r.canonicalUrl)}">View</button>` : `<a style="${S.openLink}" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open \u2197</a>`}
                 </div>
                 <div style="font-size:12px;color:#cbd5e1;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(
         r.selectedVariant && r.selectedVariant !== "Standard listing" ? r.selectedVariant : r.title
@@ -4662,7 +4918,7 @@
                 <div style="${S.card}margin-top:6px;cursor:default;">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                     <span><strong>${esc(r.store)}</strong> \xB7 ${formatMoney(r.advertisedPrice ?? r.verifiedTotalPrice, r.currency)}</span>
-                    ${r.canonicalUrl.startsWith("fb-tile://") ? `<button style="${S.btnPrimary}" data-fb-open="${esc(r.canonicalUrl)}">View</button>` : `<a style="${S.openLink}" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open \u2197</a>`}
+                    ${r.canonicalUrl.startsWith("fb-tile://") || r.canonicalUrl.startsWith("gshop-card://") ? `<button style="${S.btnPrimary}" data-fb-open="${esc(r.canonicalUrl)}">View</button>` : `<a style="${S.openLink}" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open \u2197</a>`}
                   </div>
                   <div style="font-size:12px;color:#cbd5e1;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.title)}</div>
                   <div style="font-size:11px;color:#fca5a5;margin-top:2px;">${esc(r.reason)}</div>

@@ -22,6 +22,7 @@ const banner = `// ==UserScript==
 // @author       CheapCheck
 // @match        https://www.google.com/search*
 // @match        https://google.com/search*
+// @match        https://shopping.google.com/*
 // @match        https://*.aliexpress.us/*
 // @match        https://aliexpress.us/*
 // @match        https://*.aliexpress.com/*

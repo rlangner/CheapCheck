@@ -84,22 +84,34 @@ function escapeRegex(s: string): string {
 }
 
 export function unwrapRedirectUrl(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl);
-    if (
-      (u.hostname === 'www.google.com' || u.hostname === 'google.com') &&
-      (u.pathname === '/url' || u.pathname === '/aclk')
-    ) {
-      const target =
-        u.searchParams.get('q') || u.searchParams.get('url') || u.searchParams.get('adurl');
-      if (target && (target.startsWith('http://') || target.startsWith('https://'))) {
-        return target;
+  let current = rawUrl;
+  for (let hop = 0; hop < 3; hop++) {
+    try {
+      const u = new URL(current);
+      const host = u.hostname.toLowerCase();
+      const isGoogleRedirect =
+        ((host === 'www.google.com' || host === 'google.com' || host.endsWith('.google.com')) &&
+          (u.pathname === '/url' || u.pathname === '/aclk' || u.pathname.startsWith('/pagead/aclk'))) ||
+        ((host === 'www.googleadservices.com' || host === 'googleadservices.com') &&
+          u.pathname.includes('aclk'));
+
+      if (isGoogleRedirect) {
+        const target =
+          u.searchParams.get('adurl') ||
+          u.searchParams.get('q') ||
+          u.searchParams.get('url') ||
+          u.searchParams.get('ds_dest_url');
+        if (target && (target.startsWith('http://') || target.startsWith('https://'))) {
+          current = target;
+          continue;
+        }
       }
+      return current;
+    } catch {
+      return current;
     }
-    return rawUrl;
-  } catch {
-    return rawUrl;
   }
+  return current;
 }
 
 export function canonicalizeUrl(rawUrl: string): string {
@@ -183,8 +195,12 @@ export function parsePriceNumber(input: unknown): number | null {
   return Number.isFinite(val) && val >= 0 ? Math.round(val * 100) / 100 : null;
 }
 
+function asStr(val: unknown): string {
+  return typeof val === 'string' ? val : val == null ? '' : String(val);
+}
+
 export function detectConditionFromText(text: string): ListingCondition {
-  const lower = text.toLowerCase();
+  const lower = asStr(text).toLowerCase();
   if (
     /\bfor\s+parts\b|\bnot\s+working\b|\bbroken\b|\bdefective\b|\bas[\s-]is\b|\bdead\b/.test(lower)
   ) {
@@ -199,9 +215,31 @@ export function detectConditionFromText(text: string): ListingCondition {
 }
 
 const MODEL_SUFFIX_WORDS = new Set(['ti', 'super', 'xt', 'xtx', 'gre', 'pro', 'ultra', 'max', 'fe']);
+const VERSION_PREFIX_WORDS = new Set(['gen', 'mark', 'mk', 'rev', 'series', 'ver', 'version']);
+
+function normalizeCompoundToken(raw: string): string {
+  const s = raw.replace(/\s+/g, ' ').trim();
+  const genMatch = s.match(/^gen(?:eration)?\s*-?\s*([1-9])$/i);
+  if (genMatch) return `Gen ${genMatch[1]}`;
+  const ordGenMatch = s.match(/^([1-9])(?:st|nd|rd|th)\s+gen(?:eration)?$/i);
+  if (ordGenMatch) return `Gen ${ordGenMatch[1]}`;
+  const appleJoined = s.match(/^(m[1-9])\s*-?\s*(pro|max|ultra)$/i);
+  if (appleJoined) {
+    const suf = appleJoined[2].charAt(0).toUpperCase() + appleJoined[2].slice(1).toLowerCase();
+    return `${appleJoined[1].toUpperCase()} ${suf}`;
+  }
+  const capMatch = s.match(/^(\d+)\s*(gb|tb|mb)$/i);
+  if (capMatch) return `${capMatch[1]}${capMatch[2].toUpperCase()}`;
+  const tiMatch = s.match(/^(\d{3,4})\s*-?\s*(ti|super|xt|xtx|gre)$/i);
+  if (tiMatch) {
+    const suf = tiMatch[2].toLowerCase() === 'ti' ? 'Ti' : tiMatch[2].toUpperCase();
+    return `${tiMatch[1]}${suf}`;
+  }
+  return s;
+}
 
 export function parseQueryToSpec(rawQuery: string): QuerySpec {
-  const cleaned = rawQuery.trim();
+  const cleaned = rawQuery.replace(/[“”]/g, '"').trim();
   const lower = cleaned.toLowerCase();
 
   let preferredCondition: QuerySpec['preferredCondition'] = 'any';
@@ -230,17 +268,60 @@ export function parseQueryToSpec(rawQuery: string): QuerySpec {
     'video',
   ]);
 
-  const rawTokens = cleaned
+  const userExclusions: string[] = [];
+  const quotedPhrases: string[] = [];
+
+  // 1. Extract explicit search exclusions like -"gen 1" or -parts (used on Google & eBay)
+  let remainder = cleaned.replace(/(?:^|\s)-"([^"]+)"/g, (_m, phrase: string) => {
+    const norm = normalizeCompoundToken(phrase);
+    if (norm.length >= 2) userExclusions.push(norm);
+    return ' ';
+  });
+  remainder = remainder.replace(/(?:^|\s)-([a-z0-9][a-z0-9-]*)/gi, (_m, word: string) => {
+    const norm = normalizeCompoundToken(word);
+    if (norm.length >= 2) userExclusions.push(norm);
+    return ' ';
+  });
+
+  // 2. Extract quoted exact phrases (e.g. "gen 2", "m1 max") WITHOUT the literal quote characters
+  remainder = remainder.replace(/"([^"]+)"/g, (_m, phrase: string) => {
+    const norm = normalizeCompoundToken(phrase);
+    if (norm.length >= 2 && !stopWords.has(norm.toLowerCase())) {
+      quotedPhrases.push(norm);
+    }
+    return ' ';
+  });
+
+  // 3. Tokenize remaining unquoted text BEFORE dropping 1-char tokens so "gen" + "2" / "mark" + "2" merge intact
+  const rawTokens = remainder
+    .replace(/["]/g, ' ')
     .split(/[\s,/]+/)
     .map((t) => t.trim())
-    .filter((t) => t.length >= 2 && !stopWords.has(t.toLowerCase()));
+    .filter((t) => t.length >= 1 && !stopWords.has(t.toLowerCase()));
 
-  // Merge adjacent model + suffix tokens (e.g. "3080" + "ti" -> "3080Ti", "7900" + "xtx" -> "7900XTX")
-  // and brand prefix + number (e.g. "RX" + "580" -> "RX 580")
+  // Merge adjacent model + suffix tokens (e.g. "3080" + "ti" -> "3080Ti", "m1" + "max" -> "M1 Max")
+  // and generation/version pairs (e.g. "gen" + "2" -> "Gen 2", "2nd" + "gen" -> "Gen 2", "mark" + "2" -> "Mark 2")
   const merged: string[] = [];
   for (let i = 0; i < rawTokens.length; i++) {
     const cur = rawTokens[i];
     const next = rawTokens[i + 1];
+
+    if (next && VERSION_PREFIX_WORDS.has(cur.toLowerCase()) && /^[1-9]$/.test(next)) {
+      if (cur.toLowerCase() === 'gen') {
+        merged.push(`Gen ${next}`);
+      } else {
+        const prefix = cur.charAt(0).toUpperCase() + cur.slice(1).toLowerCase();
+        merged.push(`${prefix} ${next}`);
+      }
+      i++;
+      continue;
+    }
+
+    if (next && /^([1-9])(?:st|nd|rd|th)$/i.test(cur) && /^gen(?:eration)?$/i.test(next)) {
+      merged.push(`Gen ${cur[0]}`);
+      i++;
+      continue;
+    }
 
     if (next && /^(?:\d{3,4}|m[1-9])$/i.test(cur) && MODEL_SUFFIX_WORDS.has(next.toLowerCase())) {
       const base = /^m[1-9]$/i.test(cur) ? cur.toUpperCase() : cur;
@@ -256,33 +337,17 @@ export function parseQueryToSpec(rawQuery: string): QuerySpec {
       continue;
     }
 
-    const appleChipJoined = cur.match(/^(m[1-9])(pro|max|ultra)$/i);
-    if (appleChipJoined) {
-      const suf =
-        appleChipJoined[2].charAt(0).toUpperCase() + appleChipJoined[2].slice(1).toLowerCase();
-      merged.push(`${appleChipJoined[1].toUpperCase()} ${suf}`);
-      continue;
-    }
+    // Drop remaining standalone 1-character tokens after compound merges
+    if (cur.length < 2) continue;
 
-    const capMatch = cur.match(/^(\d+)(gb|tb|mb)$/i);
-    if (capMatch) {
-      merged.push(`${capMatch[1]}${capMatch[2].toUpperCase()}`);
-      continue;
-    }
-
-    const tiMatch = cur.match(/^(\d{3,4})(ti|super|xt|xtx|gre)$/i);
-    if (tiMatch) {
-      const suf = tiMatch[2].toLowerCase() === 'ti' ? 'Ti' : tiMatch[2].toUpperCase();
-      merged.push(`${tiMatch[1]}${suf}`);
-      continue;
-    }
-
-    merged.push(cur);
+    merged.push(normalizeCompoundToken(cur));
   }
 
-  const mustMatch = Array.from(new Set(merged)).slice(0, 6);
+  // Combine unquoted tokens + quoted phrases (preserving quoted phrases even when query is long)
+  const combinedMust = [...merged, ...quotedPhrases];
+  const mustMatch = Array.from(new Set(combinedMust)).slice(0, 8);
 
-  const excludeTerms = [...DEFAULT_BAIT_EXCLUSIONS];
+  const excludeTerms = [...userExclusions, ...DEFAULT_BAIT_EXCLUSIONS];
   const gbMatch = lower.match(/\b(\d+)\s*gb\b/);
   if (gbMatch) {
     const wantedGb = Number.parseInt(gbMatch[1], 10);
@@ -302,7 +367,7 @@ export function parseQueryToSpec(rawQuery: string): QuerySpec {
 
   return {
     rawQuery: cleaned,
-    mustMatch: mustMatch.length > 0 ? mustMatch : cleaned ? [cleaned] : [],
+    mustMatch: mustMatch.length > 0 ? mustMatch : cleaned ? [cleaned.replace(/"/g, '').trim()] : [],
     excludeTerms: Array.from(new Set(excludeTerms)),
     preferredCondition,
   };
@@ -314,8 +379,22 @@ export function parseQueryToSpec(rawQuery: string): QuerySpec {
  * (e.g., "3080Ti" matches "3080 Ti", "3080-Ti", "3080ti", but NOT "3080" or "3060Ti").
  */
 export function textContainsTerm(haystack: string, term: string): boolean {
-  const cleanTerm = term.trim();
-  if (!cleanTerm) return false;
+  const safeHaystack = asStr(haystack);
+  const cleanTerm = asStr(term).replace(/^["“”]+|["“”]+$/g, '').trim();
+  if (!safeHaystack || !cleanTerm) return false;
+
+  // Product generation tokens (e.g., "Gen 2" matches "Gen 2", "Gen-2", "Gen2", "2nd Gen", "G2",
+  // but NEVER matches "Gen 1" with an unrelated "2" elsewhere in the title!)
+  const genMatch = cleanTerm.match(/^gen(?:eration)?\s*-?\s*([1-9])$/i);
+  if (genMatch) {
+    const n = genMatch[1];
+    const ord = n === '1' ? '1st' : n === '2' ? '2nd' : n === '3' ? '3rd' : `${n}th`;
+    const re = new RegExp(
+      `(?:^|[^a-z0-9])(?:gen(?:eration)?\\s*-?\\s*${n}|${ord}\\s+gen(?:eration)?|g${n})(?![a-z0-9])`,
+      'i'
+    );
+    return re.test(safeHaystack);
+  }
 
   // Capacity tokens: e.g., 32GB -> matches "32GB", "32 GB", "32G", or "32+1T"/"32/1TB" shorthand;
   // 1TB -> matches "1TB", "1 TB", "1T", "1000GB", "1024GB" (very common on AliExpress PC SKUs like "32G 1T" or "32GB+1T")
@@ -325,27 +404,27 @@ export function textContainsTerm(haystack: string, term: string): boolean {
     const unit = capMatch[2].toLowerCase();
     if (unit === 'gb') {
       const re = new RegExp(`(?:^|[^a-z0-9])${num}\\s*(?:gb|g)(?![a-z])`, 'i');
-      if (re.test(haystack)) return true;
+      if (re.test(safeHaystack)) return true;
       // Also match AliExpress RAM+Storage shorthand like "32+1T", "32+1TB", "32/1TB", "32+512G"
       const comboRe = new RegExp(
         `(?:^|[^a-z0-9])${num}\\s*[+/]\\s*(?:\\d+\\s*(?:tb|t|gb|g))(?![a-z])`,
         'i'
       );
-      return comboRe.test(haystack);
+      return comboRe.test(safeHaystack);
     }
     if (unit === 'tb') {
       const re = new RegExp(`(?:^|[^a-z0-9])${num}\\s*(?:tb|t)(?![a-z])`, 'i');
-      if (re.test(haystack)) return true;
+      if (re.test(safeHaystack)) return true;
       if (capMatch[1] === '1') {
-        return /(?:^|[^a-z0-9])(?:1000|1024)\s*(?:gb|g)(?![a-z])/i.test(haystack);
+        return /(?:^|[^a-z0-9])(?:1000|1024)\s*(?:gb|g)(?![a-z])/i.test(safeHaystack);
       }
       if (capMatch[1] === '2') {
-        return /(?:^|[^a-z0-9])(?:2000|2048)\s*(?:gb|g)(?![a-z])/i.test(haystack);
+        return /(?:^|[^a-z0-9])(?:2000|2048)\s*(?:gb|g)(?![a-z])/i.test(safeHaystack);
       }
       return false;
     }
     const re = new RegExp(`(?:^|[^a-z0-9])${num}\\s*${escapeRegex(unit)}(?![a-z])`, 'i');
-    return re.test(haystack);
+    return re.test(safeHaystack);
   }
 
   // Brand synonyms (e.g., sellers often write "MacBook Pro M1 Max" without repeating "Apple")
@@ -353,15 +432,15 @@ export function textContainsTerm(haystack: string, term: string): boolean {
   if (
     lowerTerm === 'apple' &&
     /\b(?:apple|macbook|mac\s*studio|mac\s*mini|mac\s*pro|imac|ipad|iphone|airpods)\b/i.test(
-      haystack
+      safeHaystack
     )
   ) {
     return true;
   }
-  if (lowerTerm === 'nvidia' && /\b(?:nvidia|geforce|rtx|gtx|quadro|tesla)\b/i.test(haystack)) {
+  if (lowerTerm === 'nvidia' && /\b(?:nvidia|geforce|rtx|gtx|quadro|tesla)\b/i.test(safeHaystack)) {
     return true;
   }
-  if (lowerTerm === 'amd' && /\b(?:amd|radeon|ryzen|instinct|epyc)\b/i.test(haystack)) {
+  if (lowerTerm === 'amd' && /\b(?:amd|radeon|ryzen|instinct|epyc)\b/i.test(safeHaystack)) {
     return true;
   }
 
@@ -372,7 +451,7 @@ export function textContainsTerm(haystack: string, term: string): boolean {
       `(?:^|[^a-z0-9])${base}(?:(?=\\s*-?(?:pro|max|ultra)\\b)|(?![a-z0-9]))`,
       'i'
     );
-    return re.test(haystack);
+    return re.test(safeHaystack);
   }
 
   // Model + suffix tokens: e.g., "3080Ti", "M1 Max", "7900XTX", "4070Super" -> allow optional space/hyphen before suffix
@@ -383,7 +462,7 @@ export function textContainsTerm(haystack: string, term: string): boolean {
     const base = escapeRegex(modelSuffixMatch[1]);
     const suf = escapeRegex(modelSuffixMatch[2]);
     const re = new RegExp(`(?:^|[^a-z0-9])${base}\\s*-?\\s*${suf}(?![a-z0-9])`, 'i');
-    return re.test(haystack);
+    return re.test(safeHaystack);
   }
 
   // Prefix + model number: e.g. "RX580" matches "RX 580", "RX-580", "RX580"; "MI50" matches "MI 50" / "MI50"
@@ -392,13 +471,13 @@ export function textContainsTerm(haystack: string, term: string): boolean {
     const prefix = escapeRegex(prefixNumMatch[1]);
     const num = escapeRegex(prefixNumMatch[2]);
     const re = new RegExp(`(?:^|[^a-z0-9])${prefix}\\s*-?\\s*${num}(?![a-z0-9])`, 'i');
-    return re.test(haystack);
+    return re.test(safeHaystack);
   }
 
   // Multi-word or plain token with alphanumeric boundaries
   const parts = cleanTerm.split(/\s+/).map(escapeRegex);
   const re = new RegExp(`(?:^|[^a-z0-9])${parts.join('[\\s-]+')}(?![a-z0-9])`, 'i');
-  return re.test(haystack);
+  return re.test(safeHaystack);
 }
 
 /**
@@ -406,6 +485,8 @@ export function textContainsTerm(haystack: string, term: string): boolean {
  * so we can detect competing models (e.g., RX580, RTX 3060Ti, RTX 3070, RTX 3080 non-Ti, MI25, MI60).
  */
 export function extractModelSignatures(text: string): string[] {
+  const safeText = asStr(text);
+  if (!safeText) return [];
   const found = new Set<string>();
   const patterns: RegExp[] = [
     // Branded GPU models: RTX 3080 Ti, GTX 1660 Super, RX 580, RX 6800 XT, RX580, MI50, MI100, Arc A770
@@ -417,7 +498,7 @@ export function extractModelSignatures(text: string): string[] {
   ];
 
   // Pattern 1: branded models
-  for (const m of text.matchAll(patterns[0])) {
+  for (const m of safeText.matchAll(patterns[0])) {
     const series = m[1].toLowerCase();
     const num = m[2].toLowerCase();
     const suf = (m[3] || '').toLowerCase().replace(/\s+/g, '');
@@ -425,7 +506,7 @@ export function extractModelSignatures(text: string): string[] {
   }
 
   // Pattern 2: standalone 4-digit GPU numbers (only if not already captured with a brand prefix)
-  for (const m of text.matchAll(patterns[1])) {
+  for (const m of safeText.matchAll(patterns[1])) {
     const num = m[1].toLowerCase();
     const suf = (m[2] || '').toLowerCase().replace(/\s+/g, '');
     const sig = `${num}${suf}`;
@@ -436,7 +517,7 @@ export function extractModelSignatures(text: string): string[] {
   }
 
   // Pattern 3: Apple Silicon chips
-  for (const m of text.matchAll(patterns[2])) {
+  for (const m of safeText.matchAll(patterns[2])) {
     const chip = m[1].toLowerCase();
     const suf = (m[2] || '').toLowerCase();
     found.add(`${chip}${suf}`);
@@ -484,6 +565,38 @@ export function findConflictingModel(text: string, spec: QuerySpec): string | nu
 }
 
 /**
+ * Extracts single-digit product generations (Gen 1..Gen 9, 1st..9th Gen) while ignoring
+ * Intel 10th-15th Gen CPU labels so e.g. a ThinkPad T15g Gen 2 with an 11th Gen Intel CPU matches cleanly.
+ */
+function extractProductGenerations(text: string): string[] {
+  const safeText = asStr(text);
+  if (!safeText) return [];
+  const found = new Set<string>();
+  for (const m of safeText.matchAll(/(?:^|[^a-z0-9])gen(?:eration)?\s*-?\s*([1-9])(?![a-z0-9])/gi)) {
+    found.add(`gen ${m[1]}`);
+  }
+  for (const m of safeText.matchAll(
+    /(?:^|[^a-z0-9])([1-9])(?:st|nd|rd|th)\s+gen(?:eration)?(?![a-z0-9])/gi
+  )) {
+    found.add(`gen ${m[1]}`);
+  }
+  return Array.from(found);
+}
+
+export function findConflictingGeneration(text: string, spec: QuerySpec): string | null {
+  const wantedGens = extractProductGenerations(spec.mustMatch.join(' '));
+  if (wantedGens.length === 0) return null;
+  const textGens = extractProductGenerations(text);
+  if (textGens.length === 0) return null;
+  const hasWanted = textGens.some((g) => wantedGens.includes(g));
+  const conflicting = textGens.find((g) => !wantedGens.includes(g));
+  if (!hasWanted && conflicting) {
+    return conflicting.toUpperCase();
+  }
+  return null;
+}
+
+/**
  * Identifies "key distinguishing tokens" in spec.mustMatch that MUST appear on the variant
  * itself when a listing is a multi-model or multi-tier listing (e.g., model numbers like "3080Ti", "MI50",
  * and capacities like "32GB").
@@ -493,8 +606,10 @@ function getDistinguishingSpecTokens(spec: QuerySpec): string[] {
 }
 
 export function findAccessoryBaitHit(text: string): string | null {
+  const safeText = asStr(text);
+  if (!safeText) return null;
   for (const rx of ACCESSORY_PATTERNS) {
-    const m = text.match(rx);
+    const m = safeText.match(rx);
     if (m) return m[0];
   }
   return null;
@@ -505,7 +620,9 @@ export function findAccessoryBaitHit(text: string): string | null {
  * "compare with RTX 3080Ti" or "faster than RTX 4090" don't falsely match specs.
  */
 function stripComparisonSpam(text: string): string {
-  return text.replace(
+  const safeText = asStr(text);
+  if (!safeText) return '';
+  return safeText.replace(
     /\b(?:compare(?:d)?\s+(?:to|with)|better\s+than|faster\s+than|similar\s+to|upgrade\s+from|alternative\s+to|not\s+(?:a|an)|instead\s+of)\b[^.;!\n]{0,90}/gi,
     ' '
   );
@@ -516,15 +633,16 @@ function stripComparisonSpam(text: string): string {
  * (e.g., "RTX 4060 8GB" on a 32GB RAM laptop), so we don't falsely treat GPU VRAM as wrong system RAM.
  */
 function isGpuVramCapacityMention(text: string, capTerm: string): boolean {
-  const m = capTerm.trim().match(/^(\d+)\s*(gb|g)$/i);
-  if (!m) return false;
+  const safeText = asStr(text);
+  const m = asStr(capTerm).trim().match(/^(\d+)\s*(gb|g)$/i);
+  if (!safeText || !m) return false;
   const num = escapeRegex(m[1]);
   const gpuCapRe = new RegExp(
     `(?:rtx|gtx|rx|geforce|radeon|quadro)\\s*[a-z]?\\d{3,4}(?:\\s*-?\\s*(?:ti|super|xt|xtx|m))?\\s*${num}\\s*(?:gb|g)(?![a-z0-9])`,
     'i'
   );
-  if (!gpuCapRe.test(text)) return false;
-  const stripped = text.replace(new RegExp(gpuCapRe.source, 'gi'), ' ');
+  if (!gpuCapRe.test(safeText)) return false;
+  const stripped = safeText.replace(new RegExp(gpuCapRe.source, 'gi'), ' ');
   return !textContainsTerm(stripped, capTerm);
 }
 
@@ -548,10 +666,14 @@ export function triageSearchCard(
     return { status: 'likely_bait', reason: `Accessory / part ("${baitHit}")` };
   }
 
-  // Reject wrong-model cards immediately (e.g., RX580 or RTX 3060Ti when searching for RTX 3080Ti)
+  // Reject wrong-model or wrong-generation cards immediately (e.g., RX580 for RTX 3080Ti, or Gen 1 for Gen 2)
   const conflict = findConflictingModel(card.title, spec);
   if (conflict) {
     return { status: 'likely_bait', reason: `Wrong model (${conflict})` };
+  }
+  const genConflict = findConflictingGeneration(card.title, spec);
+  if (genConflict) {
+    return { status: 'likely_bait', reason: `Wrong generation (${genConflict})` };
   }
 
   // Require key distinguishing tokens (e.g., "3080Ti", "MI50") to appear in the search card title
@@ -599,7 +721,20 @@ export interface MatchDecision {
 
 const GENERIC_PLACEHOLDER_VARIANT = /^(?:option|sku|variant|color)\s*#?\d+$/i;
 
-export function matchExtractedPage(page: ExtractedProductPage, spec: QuerySpec): MatchDecision {
+export function matchExtractedPage(rawPage: ExtractedProductPage, spec: QuerySpec): MatchDecision {
+  const page: ExtractedProductPage = {
+    ...rawPage,
+    title: asStr(rawPage?.title),
+    description: asStr(rawPage?.description),
+    specsText: rawPage?.specsText ? asStr(rawPage.specsText) : undefined,
+    variants: Array.isArray(rawPage?.variants)
+      ? rawPage.variants.map((v) => ({
+          ...v,
+          label: asStr(v?.label),
+          attributes: v?.attributes && typeof v.attributes === 'object' ? v.attributes : {},
+        }))
+      : [],
+  };
   const baseCond = page.condition;
 
   if (page.isAuction) {
@@ -667,6 +802,19 @@ export function matchExtractedPage(page: ExtractedProductPage, spec: QuerySpec):
       shippingPrice: page.shippingPrice,
       condition: baseCond,
       reason: `Rejected: listing is for ${titleModelConflict}, not ${spec.rawQuery}.`,
+    };
+  }
+  const titleGenConflict = findConflictingGeneration(page.title, spec);
+  if (titleGenConflict) {
+    return {
+      matches: false,
+      confidence: 'high',
+      selectedVariantId: null,
+      selectedVariantLabel: null,
+      verifiedItemPrice: page.basePrice,
+      shippingPrice: page.shippingPrice,
+      condition: baseCond,
+      reason: `Rejected: listing is ${titleGenConflict}, not ${spec.rawQuery}.`,
     };
   }
 
@@ -737,11 +885,17 @@ export function matchExtractedPage(page: ExtractedProductPage, spec: QuerySpec):
 
       let excludedBy: string | null = findAccessoryBaitHit(variantText);
 
-      // Reject any variant that explicitly names a different model (e.g., RX580, 3060Ti, plain 3080 when 3080Ti wanted)
+      // Reject any variant that explicitly names a different model or generation (e.g., RX580, Gen 1 when Gen 2 wanted)
       if (!excludedBy) {
         const varConflict = findConflictingModel(variantText, spec);
         if (varConflict) {
           excludedBy = `wrong model ${varConflict}`;
+        }
+      }
+      if (!excludedBy) {
+        const varGenConflict = findConflictingGeneration(variantText, spec);
+        if (varGenConflict) {
+          excludedBy = `wrong generation ${varGenConflict}`;
         }
       }
 

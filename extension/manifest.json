@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CheapCheck — Variant-Verified Price Finder",
-  "version": "1.0.13",
+  "version": "1.0.16",
   "description": "Exposes bait-and-switch variant prices and accessories on Google, AliExpress, eBay, Facebook Marketplace, and Mercari using your real browser with zero search API fees.",
   "permissions": [
     "storage",
@@ -40,6 +40,8 @@
     {
       "matches": [
         "https://www.google.com/search*",
+        "https://google.com/search*",
+        "https://shopping.google.com/*",
         "https://www.aliexpress.us/w/*",
         "https://www.aliexpress.com/w/*",
         "https://www.aliexpress.us/wholesale*",
