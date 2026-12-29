@@ -759,4 +759,42 @@ describe('Facebook Marketplace & Mercari support', () => {
       )
     ).toBe('https://www.ebay.com/itm/237032671767');
   });
+
+  it('toggles eBay auction results off (default) or on via spec.includeAuctions', () => {
+    const baseSpec = parseQueryToSpec('thinkpad t15g gen 2');
+    const auctionCard = {
+      title: 'Lenovo ThinkPad T15g Gen 2 i7 32GB 1TB RTX 3070',
+      isAuction: true,
+    };
+
+    // Off by default -> triaged as auction and rejected on page verification
+    expect(triageSearchCard(auctionCard, baseSpec).status).toBe('auction');
+
+    const auctionPage: ExtractedProductPage = {
+      url: 'https://www.ebay.com/itm/555666777888',
+      finalUrl: 'https://www.ebay.com/itm/555666777888',
+      store: 'eBay',
+      extractor: 'ebay',
+      status: 'ok',
+      title: auctionCard.title,
+      description: 'Starting bid auction.',
+      basePrice: 410,
+      currency: 'USD',
+      shippingPrice: 15,
+      condition: 'used',
+      isAuction: true,
+      inStock: true,
+      variants: [],
+      extractedAt: new Date().toISOString(),
+    };
+    expect(matchExtractedPage(auctionPage, baseSpec).matches).toBe(false);
+
+    // Toggled ON -> passes triage and verifies cleanly at current bid + shipping
+    const withAuctions = { ...baseSpec, includeAuctions: true };
+    expect(triageSearchCard(auctionCard, withAuctions).status).toBe('ok');
+    const matchRes = matchExtractedPage(auctionPage, withAuctions);
+    expect(matchRes.matches).toBe(true);
+    expect(matchRes.verifiedItemPrice).toBe(410);
+    expect(matchRes.shippingPrice).toBe(15);
+  });
 });

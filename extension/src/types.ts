@@ -6,6 +6,7 @@ export interface ExtensionSettings {
   maxVerifyCount: number;
   cacheTtlHours: number;
   tabTimeoutSec: number;
+  includeEbayAuctions?: boolean;
   llmMode: LlmMode;
   ollamaUrl: string;
   ollamaModel: string;
@@ -20,6 +21,7 @@ export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
   maxVerifyCount: 20,
   cacheTtlHours: 6,
   tabTimeoutSec: 14,
+  includeEbayAuctions: false,
   llmMode: 'none',
   ollamaUrl: 'http://localhost:11434/v1',
   ollamaModel: 'qwen2.5:7b',
@@ -35,6 +37,7 @@ export interface QuerySpec {
   mustMatch: string[];
   excludeTerms: string[];
   preferredCondition: 'any' | 'new' | 'used';
+  includeAuctions?: boolean;
 }
 
 export interface SearchCardCandidate {

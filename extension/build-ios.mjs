@@ -38,6 +38,7 @@ const banner = `// ==UserScript==
 // @match        https://*.backmarket.com/*
 // @match        https://*.amazon.com/*
 // @grant        none
+// @inject-into  content
 // @run-at       document-end
 // ==/UserScript==
 `;
@@ -47,34 +48,50 @@ await esbuild.build({
   outfile: outFile,
   bundle: true,
   format: 'iife',
-  target: ['safari16'],
-  minify: false,
-  banner: { js: banner },
+  target: ['safari15'],
+  minify: true,
+  banner: {
+    js: `${banner}try{document.documentElement&&document.documentElement.setAttribute("data-cc-diag","TOP:v${version}");}catch(e){}\n`,
+  },
 });
 
-// Tiny 10-line diagnostic script to confirm Userscripts execution on iPhone Safari
+// Tiny diagnostic script to confirm Userscripts execution & CheapCheck state on iPhone/iPad Safari
 const pingScript = `// ==UserScript==
 // @name         CheapCheck Ping Test
-// @version      1.0.0
+// @version      ${version}
 // @match        https://*.ebay.com/*
+// @match        https://*.facebook.com/*
+// @match        https://facebook.com/*
 // @grant        none
+// @inject-into  content
 // @run-at       document-end
 // ==/UserScript==
 (function () {
   if (window.top !== window.self) return;
   var el = document.createElement('div');
-  el.textContent = 'Userscripts OK on ' + location.hostname;
-  el.style.position = 'fixed';
-  el.style.top = '10px';
-  el.style.left = '10px';
-  el.style.zIndex = '2147483647';
-  el.style.background = '#16a34a';
-  el.style.color = '#ffffff';
-  el.style.padding = '8px 12px';
-  el.style.borderRadius = '8px';
-  el.style.fontWeight = '700';
-  el.style.fontFamily = '-apple-system, sans-serif';
-  (document.body || document.documentElement).appendChild(el);
+  el.id = 'cheapcheck-ping-diag';
+  el.style.setProperty('position', 'fixed', 'important');
+  el.style.setProperty('top', '12px', 'important');
+  el.style.setProperty('left', '12px', 'important');
+  el.style.setProperty('z-index', '2147483647', 'important');
+  el.style.setProperty('background', '#16a34a', 'important');
+  el.style.setProperty('color', '#ffffff', 'important');
+  el.style.setProperty('padding', '8px 12px', 'important');
+  el.style.setProperty('border-radius', '8px', 'important');
+  el.style.setProperty('font-weight', '700', 'important');
+  el.style.setProperty('font-size', '12px', 'important');
+  el.style.setProperty('max-width', '90vw', 'important');
+  el.style.setProperty('font-family', '-apple-system, sans-serif', 'important');
+  function refresh() {
+    var diag = document.documentElement.getAttribute('data-cc-diag') || 'NO_CC_BOOT';
+    var r = document.getElementById('cheapcheck-ios-root');
+    var box = r ? Math.round(r.getBoundingClientRect().width) + 'x' + Math.round(r.getBoundingClientRect().height) + '@y' + Math.round(r.getBoundingClientRect().top) : 'NO_ROOT';
+    el.textContent = 'Ping OK (' + location.hostname + ') | ' + diag + ' | root=' + box;
+  }
+  refresh();
+  (document.documentElement || document.body).appendChild(el);
+  setTimeout(refresh, 1500);
+  setTimeout(refresh, 3500);
 })();
 `;
 fs.writeFileSync(pingFile, pingScript, 'utf8');

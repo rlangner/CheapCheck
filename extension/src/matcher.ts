@@ -653,7 +653,7 @@ export function triageSearchCard(
   card: Pick<SearchCardCandidate, 'title' | 'isAuction' | 'conditionText'>,
   spec: QuerySpec
 ): { status: 'ok' | 'likely_bait' | 'auction'; reason?: string } {
-  if (card.isAuction) {
+  if (card.isAuction && !spec.includeAuctions) {
     return { status: 'auction', reason: 'Active auction (not Buy It Now)' };
   }
 
@@ -737,7 +737,7 @@ export function matchExtractedPage(rawPage: ExtractedProductPage, spec: QuerySpe
   };
   const baseCond = page.condition;
 
-  if (page.isAuction) {
+  if (page.isAuction && !spec.includeAuctions) {
     return {
       matches: false,
       confidence: 'high',

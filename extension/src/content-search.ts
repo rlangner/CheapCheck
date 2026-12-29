@@ -121,7 +121,8 @@ function updateInlineCardBadge(card: ScannedCard): void {
         verified.selectedVariant && verified.selectedVariant !== 'Standard listing'
           ? ` · ${verified.selectedVariant.slice(0, 28)}`
           : '';
-      pill.textContent = `${jumped ? '⚠' : '✓'} ${formatMoney(verified.verifiedTotalPrice, verified.currency)}${deltaStr}${variantShort}`;
+      const auctionTag = verified.isAuction ? ' · Auction' : '';
+      pill.textContent = `${jumped ? '⚠' : '✓'} ${formatMoney(verified.verifiedTotalPrice, verified.currency)}${deltaStr}${auctionTag}${variantShort}`;
       pill.title = verified.reason;
     } else if (verified.bucket === 'rejected') {
       pill.style.background = '#fee2e2';
@@ -398,17 +399,37 @@ function renderOverlay(): void {
   }
 
   if (!drawerOpen) {
+    const isEbay = window.location.hostname.toLowerCase().includes('ebay.');
+    const includeAuctions = Boolean(currentSpec.includeAuctions);
     const verifyN = Math.min(maxVerify, okCount || scannedCards.length);
     const bestLabel = lowestPrice !== null ? ` · Best: <strong style="color:#4ade80">${formatMoney(lowestPrice)}</strong>` : '';
+    const auctionBtnHtml = isEbay
+      ? `<button class="btn" id="cc-toggle-auctions" style="${
+          includeAuctions
+            ? 'background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fde68a;'
+            : ''
+        }" title="Include or hide eBay auction listings">Auctions: ${includeAuctions ? 'On' : 'Off'}</button>`
+      : '';
     root.innerHTML = `${css}
       <div class="bar">
         <span class="dot"></span>
         <span><strong>CheapCheck</strong> · ${scannedCards.length} items${baitCount > 0 ? ` (${baitCount} bait)` : ''}${bestLabel}</span>
+        ${auctionBtnHtml}
         <button class="btn btn-primary" id="cc-verify-top">Verify Top ${verifyN}</button>
         <button class="btn" id="cc-open-table">Table${resultsByCanon.size > 0 ? ` (${verified.length})` : ''}</button>
         <button class="btn" id="cc-min" title="Minimize">−</button>
       </div>
     `;
+    root.getElementById('cc-toggle-auctions')?.addEventListener('click', () => {
+      const nextVal = !currentSpec.includeAuctions;
+      currentSpec = { ...currentSpec, includeAuctions: nextVal };
+      if (settingsCache) settingsCache = { ...settingsCache, includeEbayAuctions: nextVal };
+      void sendRuntimeMessage({
+        type: 'SAVE_SETTINGS',
+        settings: { includeEbayAuctions: nextVal },
+      }).catch(() => {});
+      void refilterWithUpdatedSpec();
+    });
     root.getElementById('cc-verify-top')?.addEventListener('click', () => {
       const toCheck = scannedCards
         .map((s) => s.candidate)
@@ -462,6 +483,7 @@ function renderOverlay(): void {
                   <tr class="row ${isBest ? 'best' : ''}" data-expand="${escapeHtml(r.canonicalUrl)}">
                     <td>
                       <strong>${escapeHtml(r.store)}</strong>
+                      ${r.isAuction ? ' <span class="badge b-amber">Auction</span>' : ''}
                       ${cond ? ` <span class="badge b-gray">${cond}</span>` : ''}
                     </td>
                     <td class="price ${isBest ? 'price-best' : ''}">
@@ -614,12 +636,23 @@ function renderOverlay(): void {
             : ''
         }
 
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;gap:8px;flex-wrap:wrap;">
           <strong style="font-size:12px;">Verified Matches <span class="badge b-green">${verified.length}</span></strong>
-          <div class="tabs">
-            <button class="tab ${condFilter === 'all' ? 'active' : ''}" data-cond="all">All</button>
-            <button class="tab ${condFilter === 'new' ? 'active' : ''}" data-cond="new">New</button>
-            <button class="tab ${condFilter === 'used' ? 'active' : ''}" data-cond="used">Used</button>
+          <div style="display:flex;align-items:center;gap:6px;">
+            ${
+              window.location.hostname.toLowerCase().includes('ebay.')
+                ? `<button class="btn" id="cc-toggle-auctions-drawer" style="padding:3px 9px;font-size:11px;${
+                    currentSpec.includeAuctions
+                      ? 'background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fde68a;'
+                      : ''
+                  }" title="Include or hide eBay auction listings">Auctions: ${currentSpec.includeAuctions ? 'On' : 'Off'}</button>`
+                : ''
+            }
+            <div class="tabs">
+              <button class="tab ${condFilter === 'all' ? 'active' : ''}" data-cond="all">All</button>
+              <button class="tab ${condFilter === 'new' ? 'active' : ''}" data-cond="new">New</button>
+              <button class="tab ${condFilter === 'used' ? 'active' : ''}" data-cond="used">Used</button>
+            </div>
           </div>
         </div>
 
@@ -634,6 +667,17 @@ function renderOverlay(): void {
   root.getElementById('cc-collapse')?.addEventListener('click', () => {
     drawerOpen = false;
     renderOverlay();
+  });
+
+  root.getElementById('cc-toggle-auctions-drawer')?.addEventListener('click', () => {
+    const nextVal = !currentSpec.includeAuctions;
+    currentSpec = { ...currentSpec, includeAuctions: nextVal };
+    if (settingsCache) settingsCache = { ...settingsCache, includeEbayAuctions: nextVal };
+    void sendRuntimeMessage({
+      type: 'SAVE_SETTINGS',
+      settings: { includeEbayAuctions: nextVal },
+    }).catch(() => {});
+    void refilterWithUpdatedSpec();
   });
 
   root.getElementById('cc-stop')?.addEventListener('click', () => {
@@ -823,7 +867,6 @@ async function initializeScan(): Promise<void> {
     return;
   }
 
-  currentSpec = parseQueryToSpec(query);
   if (!settingsCache) {
     const settingsRes = await sendRuntimeMessage<{ ok: boolean; settings?: ExtensionSettings }>({
       type: 'GET_SETTINGS',
@@ -832,6 +875,12 @@ async function initializeScan(): Promise<void> {
       settingsCache = settingsRes.settings;
     }
   }
+
+  const isEbay = window.location.hostname.toLowerCase().includes('ebay.');
+  currentSpec = {
+    ...parseQueryToSpec(query),
+    includeAuctions: Boolean(isEbay && settingsCache?.includeEbayAuctions),
+  };
 
   scannedCards = scanSearchPage(document, window.location.href, currentSpec);
   if (scannedCards.length === 0) {

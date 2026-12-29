@@ -3,6 +3,7 @@ import type { ExtractedProductPage, QuerySpec } from '../types.js';
 export interface IosSettings {
   maxVerifyCount: number;
   cacheTtlHours: number;
+  includeEbayAuctions: boolean;
 }
 
 export interface IosScanQueue {
@@ -19,6 +20,7 @@ export interface IosScanQueue {
 export const DEFAULT_IOS_SETTINGS: IosSettings = {
   maxVerifyCount: 20,
   cacheTtlHours: 6,
+  includeEbayAuctions: false,
 };
 
 interface CachedEntry {
@@ -213,6 +215,9 @@ export async function loadIosSettings(): Promise<IosSettings> {
       0,
       Math.min(168, Math.round(saved.cacheTtlHours ?? DEFAULT_IOS_SETTINGS.cacheTtlHours))
     ),
+    includeEbayAuctions: Boolean(
+      saved.includeEbayAuctions ?? DEFAULT_IOS_SETTINGS.includeEbayAuctions
+    ),
   };
 }
 
@@ -227,6 +232,7 @@ export async function saveIosSettings(patch: Partial<IosSettings>): Promise<IosS
       0,
       Math.min(168, Math.round(patch.cacheTtlHours ?? cur.cacheTtlHours))
     ),
+    includeEbayAuctions: Boolean(patch.includeEbayAuctions ?? cur.includeEbayAuctions),
   };
   await gmSet(SETTINGS_KEY, next);
   return next;

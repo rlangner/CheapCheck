@@ -168,15 +168,73 @@ function applyCssom(el: HTMLElement, cssText: string): void {
   }
 }
 
+const VOID_TAGS = new Set(['input', 'br', 'hr', 'img', 'meta', 'link']);
+
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
 /**
- * After setting innerHTML with style="..." attributes, promote them to CSSOM properties
- * so strict CSP headers (like eBay's style-src) cannot strip styling or fixed positioning!
+ * Trusted-Types-proof HTML-to-DOM renderer: builds CheapCheck's UI using strictly native
+ * DOM APIs (`createElement`, `createTextNode`, `setAttribute`, CSSOM `style.setProperty`,
+ * `replaceChildren`). Never calls `innerHTML` or `DOMParser`, so strict host CSPs
+ * (`require-trusted-types-for 'script'` on desktop Facebook / iPad Safari, and `style-src 'self'`
+ * on eBay) can never block CheapCheck's UI.
  */
-function promoteInlineStylesToCssom(container: HTMLElement): void {
-  container.querySelectorAll<HTMLElement>('[style]').forEach((el) => {
-    const cssText = el.getAttribute('style');
-    if (cssText) applyCssom(el, cssText);
-  });
+function setSafeHtml(container: HTMLElement, html: string): void {
+  const frag = document.createDocumentFragment();
+  const stack: Array<DocumentFragment | HTMLElement> = [frag];
+  const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^<>]*?)?)(\/?)>|([^<]+)/g;
+  const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m[5] !== undefined) {
+      stack[stack.length - 1].appendChild(document.createTextNode(decodeHtmlEntities(m[5])));
+      continue;
+    }
+    const isClose = m[1] === '/';
+    const tag = m[2].toLowerCase();
+    const rawAttrs = m[3] || '';
+    const isSelfClose = m[4] === '/' || VOID_TAGS.has(tag);
+
+    if (isClose) {
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if ((stack[i] as HTMLElement).tagName.toLowerCase() === tag) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const el = document.createElement(tag);
+    attrRe.lastIndex = 0;
+    let am: RegExpExecArray | null;
+    while ((am = attrRe.exec(rawAttrs)) !== null) {
+      const name = am[1];
+      const val = decodeHtmlEntities(am[2] ?? am[3] ?? am[4] ?? '');
+      if (name.toLowerCase() === 'style') {
+        applyCssom(el, val);
+      } else {
+        el.setAttribute(name, val);
+        if (tag === 'input' && name.toLowerCase() === 'value') {
+          (el as HTMLInputElement).value = val;
+        }
+      }
+    }
+    stack[stack.length - 1].appendChild(el);
+    if (!isSelfClose) {
+      stack.push(el);
+    }
+  }
+
+  container.replaceChildren(frag);
 }
 
 let gmStylesInjected = false;
@@ -192,7 +250,9 @@ function ensureRoot(): HTMLElement {
     root = document.createElement('div');
     root.id = HOST_ROOT_ID;
     applyCssom(root, S.root);
-    (document.body || document.documentElement).appendChild(root);
+    // Append to documentElement so desktop Facebook Comet hydration on document.body (iPad Safari)
+    // cannot remove or clip CheapCheck's floating UI!
+    (document.documentElement || document.body).appendChild(root);
   }
   return root;
 }
@@ -202,11 +262,23 @@ function removeRoot(): void {
   if (existing) existing.remove();
 }
 
+function setDiag(step: string): void {
+  try {
+    document.documentElement?.setAttribute('data-cc-diag', step.slice(0, 140));
+  } catch {
+    // ignore
+  }
+}
+
 function showFatalErrorPill(err: unknown): void {
   try {
-    const root = ensureRoot();
     const msg = err instanceof Error ? err.message : String(err);
-    root.innerHTML = `<div style="${S.pill}"><span style="${S.dot}background:#ef4444;"></span><span style="${S.pillText}">CheapCheck err: ${esc(msg.slice(0, 60))}</span></div>`;
+    setDiag(`ERR:${msg}`);
+    const root = ensureRoot();
+    setSafeHtml(
+      root,
+      `<div style="${S.pill}"><span style="${S.dot}background:#ef4444;"></span><span style="${S.pillText}">CheapCheck err: ${esc(msg.slice(0, 60))}</span></div>`
+    );
   } catch {
     // ignore
   }
@@ -350,7 +422,7 @@ function updateInlineCardBadge(card: ScannedCard): void {
     element.insertBefore(wrap, element.firstChild);
   }
 
-  wrap.innerHTML = '';
+  wrap.replaceChildren();
   const verified = resultsByCanon.get(canon);
 
   const mkPill = (bg: string, fg: string, border: string, text: string, title?: string) => {
@@ -368,12 +440,13 @@ function updateInlineCardBadge(card: ScannedCard): void {
     if (verified.bucket === 'verified') {
       const jumped = verified.priceDelta !== null && verified.priceDelta > 1;
       const delta = jumped ? ` +${formatMoney(verified.priceDelta, verified.currency)}` : '';
+      const aucTag = verified.isAuction ? ' · Bid' : '';
       wrap.appendChild(
         mkPill(
           jumped ? '#fef3c7' : '#dcfce7',
           jumped ? '#92400e' : '#166534',
           jumped ? '#f59e0b' : '#22c55e',
-          `${jumped ? '⚠' : '✓'} ${formatMoney(verified.verifiedTotalPrice, verified.currency)}${delta}`,
+          `${jumped ? '⚠' : '✓'} ${formatMoney(verified.verifiedTotalPrice, verified.currency)}${delta}${aucTag}`,
           verified.reason
         )
       );
@@ -666,7 +739,9 @@ function renderProductPageUi(): void {
       }
     }
 
-    root.innerHTML = `
+    setSafeHtml(
+      root,
+      `
       <div style="${S.pill}">
         <span style="${S.dot}background:${dotColor};"></span>
         <span style="${S.pillText}">${esc(statusTxt)}</span>
@@ -677,7 +752,8 @@ function renderProductPageUi(): void {
         }
         <button style="${S.btnDanger}" id="cc-q-finish">Finish</button>
       </div>
-    `;
+    `
+    );
     root.querySelector('#cc-q-pause')?.addEventListener('click', () => {
       cancelQueueAdvanceTimer();
       if (activeQueue) {
@@ -697,7 +773,10 @@ function renderProductPageUi(): void {
   }
 
   if (minimized) {
-    root.innerHTML = `<div style="${S.pill}"><span style="${S.dot}background:#22c55e;"></span><button style="${S.btn}" id="cc-unmin">CheapCheck</button></div>`;
+    setSafeHtml(
+      root,
+      `<div style="${S.pill}"><span style="${S.dot}background:#22c55e;"></span><button style="${S.btn}" id="cc-unmin">CheapCheck</button></div>`
+    );
     root.querySelector('#cc-unmin')?.addEventListener('click', () => {
       minimized = false;
       renderUi();
@@ -747,14 +826,17 @@ function renderProductPageUi(): void {
       }
     }
 
-    root.innerHTML = `
+    setSafeHtml(
+      root,
+      `
       <div style="${S.pill}">
         <span style="${S.dot}background:${dotColor};"></span>
         <span style="${S.pillText}">${esc(label)}</span>
         <button style="${S.btnPrimary}" id="cc-open-prod">Details</button>
         <button style="${S.btn}" id="cc-min">−</button>
       </div>
-    `;
+    `
+    );
     root.querySelector('#cc-open-prod')?.addEventListener('click', () => {
       drawerOpen = true;
       renderUi();
@@ -770,7 +852,9 @@ function renderProductPageUi(): void {
     (a, b) => (a.price ?? Number.POSITIVE_INFINITY) - (b.price ?? Number.POSITIVE_INFINITY)
   );
 
-  root.innerHTML = `
+  setSafeHtml(
+    root,
+    `
     <div style="${S.sheet}">
       <div style="${S.sheetHead}">
         <div style="display:flex;align-items:center;gap:6px;min-width:0;">
@@ -828,7 +912,8 @@ function renderProductPageUi(): void {
         }
       </div>
     </div>
-  `;
+  `
+  );
 
   root.querySelector('#cc-close')?.addEventListener('click', () => {
     drawerOpen = false;
@@ -849,14 +934,17 @@ function renderSearchUi(): void {
 
   const root = ensureRoot();
   if (scannedCards.length === 0) {
-    root.innerHTML = `
+    setSafeHtml(
+      root,
+      `
       <div style="${S.pill}">
         <span style="${S.dot}background:#f59e0b;"></span>
         <span style="${S.pillText}">CheapCheck · 0 cards</span>
         <button style="${S.btnPrimary}" id="cc-rescan-empty">Rescan</button>
         <button style="${S.btn}" id="cc-min-empty">−</button>
       </div>
-    `;
+    `
+    );
     root.querySelector('#cc-rescan-empty')?.addEventListener('click', () => {
       void initCurrentPage();
     });
@@ -896,7 +984,10 @@ function renderSearchUi(): void {
   const verifyN = Math.min(settings.maxVerifyCount, okCount);
 
   if (minimized) {
-    root.innerHTML = `<div style="${S.pill}"><span style="${S.dot}background:#22c55e;"></span><button style="${S.btn}" id="cc-unmin">CheapCheck (${verified.length})</button></div>`;
+    setSafeHtml(
+      root,
+      `<div style="${S.pill}"><span style="${S.dot}background:#22c55e;"></span><button style="${S.btn}" id="cc-unmin">CheapCheck (${verified.length})</button></div>`
+    );
     root.querySelector('#cc-unmin')?.addEventListener('click', () => {
       minimized = false;
       renderUi();
@@ -905,16 +996,36 @@ function renderSearchUi(): void {
   }
 
   if (!drawerOpen) {
+    const isEbay = window.location.hostname.toLowerCase().includes('ebay.');
+    const includeAuctions = Boolean(currentSpec.includeAuctions);
     const bestTxt = lowest !== null ? ` · ${formatMoney(lowest)}` : '';
-    root.innerHTML = `
+    const auctionBtn = isEbay
+      ? `<button style="${S.btn}${
+          includeAuctions
+            ? 'background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fde68a;'
+            : ''
+        }" id="cc-toggle-auctions">Bid: ${includeAuctions ? 'On' : 'Off'}</button>`
+      : '';
+    setSafeHtml(
+      root,
+      `
       <div style="${S.pill}">
         <span style="${S.dot}background:#22c55e;"></span>
         <span style="${S.pillText}">${scannedCards.length} items${baitCount > 0 ? ` (${baitCount} bait)` : ''}${bestTxt}</span>
+        ${auctionBtn}
         <button style="${S.btnPrimary}" id="cc-verify-top">Verify ${verifyN || scannedCards.length}</button>
         <button style="${S.btn}" id="cc-open">List${verified.length > 0 ? ` (${verified.length})` : ''}</button>
         <button style="${S.btn}" id="cc-min">−</button>
       </div>
-    `;
+    `
+    );
+    root.querySelector('#cc-toggle-auctions')?.addEventListener('click', () => {
+      const nextVal = !currentSpec.includeAuctions;
+      currentSpec = { ...currentSpec, includeAuctions: nextVal };
+      settings = { ...settings, includeEbayAuctions: nextVal };
+      void saveIosSettings({ includeEbayAuctions: nextVal });
+      void refilterWithUpdatedSpec();
+    });
     root.querySelector('#cc-verify-top')?.addEventListener('click', () => {
       const ok = scannedCards
         .map((s) => s.candidate)
@@ -956,6 +1067,7 @@ function renderSearchUi(): void {
                     <span style="font-weight:800;font-size:15px;color:${isBest ? '#4ade80' : '#f8fafc'};">${formatMoney(r.verifiedTotalPrice, r.currency)}</span>
                     ${jumped ? `<span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:rgba(245,158,11,0.18);color:#fbbf24;">+${formatMoney(r.priceDelta, r.currency)}</span>` : ''}
                     <strong style="font-size:12px;color:#e2e8f0;">${esc(r.store)}</strong>
+                    ${r.isAuction ? `<span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:rgba(245,158,11,0.18);color:#fbbf24;">Auction</span>` : ''}
                     ${cond ? `<span style="padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;background:#1e293b;color:#94a3b8;">${cond}</span>` : ''}
                   </div>
                   ${
@@ -1049,7 +1161,9 @@ function renderSearchUi(): void {
   const tabBtn = (active: boolean) =>
     `border:none;background:${active ? '#1e293b' : 'transparent'};color:${active ? '#f8fafc' : '#94a3b8'};padding:4px 9px;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin:0;`;
 
-  root.innerHTML = `
+  setSafeHtml(
+    root,
+    `
     <div style="${S.sheet}">
       <div style="${S.sheetHead}">
         <div style="display:flex;align-items:center;gap:6px;min-width:0;">
@@ -1107,7 +1221,16 @@ function renderSearchUi(): void {
 
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin:6px 0 8px;flex-wrap:wrap;">
           <strong style="font-size:12px;color:#f8fafc;">Verified <span style="padding:1px 6px;border-radius:999px;font-size:10px;background:rgba(34,197,94,0.18);color:#4ade80;">${verified.length}</span></strong>
-          <div style="display:flex;gap:6px;align-items:center;">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            ${
+              window.location.hostname.toLowerCase().includes('ebay.')
+                ? `<button style="${S.btn}${
+                    currentSpec.includeAuctions
+                      ? 'background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fde68a;'
+                      : ''
+                  }" id="cc-toggle-auctions-drawer">Auctions: ${currentSpec.includeAuctions ? 'On' : 'Off'}</button>`
+                : ''
+            }
             <div style="display:inline-flex;gap:2px;background:#111827;padding:2px;border-radius:8px;border:1px solid #1f2937;">
               <button style="${tabBtn(condFilter === 'all')}" data-c="all">All</button>
               <button style="${tabBtn(condFilter === 'new')}" data-c="new">New</button>
@@ -1130,8 +1253,16 @@ function renderSearchUi(): void {
         <button style="${S.btnDanger}" id="cc-clear-cache">Clear Cache (${cacheCount})</button>
       </div>
     </div>
-  `;
+  `
+  );
 
+  root.querySelector('#cc-toggle-auctions-drawer')?.addEventListener('click', () => {
+    const nextVal = !currentSpec.includeAuctions;
+    currentSpec = { ...currentSpec, includeAuctions: nextVal };
+    settings = { ...settings, includeEbayAuctions: nextVal };
+    void saveIosSettings({ includeEbayAuctions: nextVal });
+    void refilterWithUpdatedSpec();
+  });
   root.querySelector('#cc-close')?.addEventListener('click', () => {
     drawerOpen = false;
     renderUi();
@@ -1417,8 +1548,6 @@ function renderUi(): void {
       removeRoot();
       return;
     }
-    const root = document.getElementById(HOST_ROOT_ID);
-    if (root) promoteInlineStylesToCssom(root);
   } catch (err) {
     showFatalErrorPill(err);
   }
@@ -1489,6 +1618,7 @@ async function hydrateCachedForCards(cards: ScannedCard[]): Promise<void> {
 async function initCurrentPage(): Promise<void> {
   try {
     pageMode = detectPageMode(window.location.href, document);
+    setDiag(`init:mode=${pageMode}`);
 
     if (pageMode === 'product') {
       clearInlineBadges();
@@ -1552,6 +1682,7 @@ async function initCurrentPage(): Promise<void> {
 
       // Render immediately before async GM storage calls
       scannedCards = scanMobileSearchPage(document, window.location.href, currentSpec);
+      setDiag(`search:q=${currentQuery || '(empty)'}:cards=${scannedCards.length}`);
       if (scannedCards.length > 0) {
         updateAllInlineBadges();
       }
@@ -1559,6 +1690,17 @@ async function initCurrentPage(): Promise<void> {
 
       settings = await loadIosSettings();
       cacheCount = await getIosCacheCount();
+      if (
+        window.location.hostname.toLowerCase().includes('ebay.') &&
+        Boolean(settings.includeEbayAuctions) !== Boolean(currentSpec.includeAuctions)
+      ) {
+        currentSpec = { ...currentSpec, includeAuctions: Boolean(settings.includeEbayAuctions) };
+        for (const sc of scannedCards) {
+          const t = triageSearchCard(sc.candidate, currentSpec);
+          sc.candidate.triageStatus = t.status;
+          sc.candidate.triageReason = t.reason;
+        }
+      }
       if (currentQuery) {
         await saveLastSearchSpec(currentSpec);
       }
@@ -1622,8 +1764,8 @@ window.setInterval(() => {
     void handleRouteChange();
     return;
   }
-  // Facebook's mobile SPA often keeps the URL at https://www.facebook.com/ while switching
-  // between News Feed and Marketplace search results, or updating the search query in-place.
+  // Facebook's desktop/mobile SPA (including iPad Safari) often keeps or changes Marketplace DOM
+  // in-place and may detach nodes during React hydration.
   if (window.location.hostname.toLowerCase().includes('facebook.')) {
     const liveMode = detectPageMode(window.location.href, document);
     if (liveMode !== pageMode) {
@@ -1634,7 +1776,15 @@ window.setInterval(() => {
       const liveQuery = extractMobileSearchQuery(window.location.href, document);
       if (liveQuery && liveQuery !== currentQuery) {
         void handleRouteChange(true);
+        return;
       }
+    }
+  }
+  if ((pageMode === 'search' || pageMode === 'product') && !document.getElementById(HOST_ROOT_ID)) {
+    const isGoogle = window.location.hostname.toLowerCase().includes('google.');
+    const isGoogleShopping = isGoogle && /[?&](?:udm=28|tbm=shop)\b/i.test(window.location.search);
+    if (!isGoogle || isGoogleShopping || scannedCards.length > 0) {
+      renderUi();
     }
   }
 }, 800);
@@ -1714,13 +1864,19 @@ function attachFacebookSearchCapture(): void {
 }
 
 function boot(): void {
-  if (window.top !== window.self) return;
-  attachFacebookSearchCapture();
-  void initCurrentPage().then(() => {
-    if (document.body) {
-      observer.observe(document.body, { childList: true, subtree: true });
-    }
-  });
+  try {
+    if (window.top !== window.self) return;
+    setDiag(`boot:ok:${window.location.hostname}`);
+    attachFacebookSearchCapture();
+    void initCurrentPage().then(() => {
+      const target = document.documentElement || document.body;
+      if (target) {
+        observer.observe(target, { childList: true, subtree: true });
+      }
+    });
+  } catch (err) {
+    showFatalErrorPill(err);
+  }
 }
 
 if (document.readyState === 'loading') {

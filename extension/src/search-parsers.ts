@@ -90,7 +90,7 @@ export function extractSearchQueryFromUrl(urlStr: string, doc?: Document): strin
       if (m) return decodeURIComponent(m[1]).replace(/[-+]+/g, ' ').trim();
     }
     if (host.includes('facebook.')) {
-      if (!/\/marketplace(?:\/[^/]+)?\/search/i.test(u.pathname)) return '';
+      if (!/\/marketplace(?:\/.*)?\/search/i.test(u.pathname)) return '';
       return (u.searchParams.get('query') || u.searchParams.get('q') || '').trim();
     }
     if (host.includes('mercari.')) {

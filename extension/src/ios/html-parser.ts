@@ -822,8 +822,11 @@ export function parseEbayFetchedHtml(html: string, url: string): ExtractedProduc
   const isAuction = hasBid && !hasBin;
 
   const binPriceText =
-    doc?.querySelector('[data-testid="x-bin-price"] .ux-textspans, .x-price-primary .ux-textspans')?.textContent?.trim() ||
-    '';
+    doc
+      ?.querySelector(
+        '[data-testid="x-bin-price"] .ux-textspans, [data-testid="x-bid-price"] .ux-textspans, .x-bid-price .ux-textspans, .x-price-primary .ux-textspans, #prcIsum, #prcIsum_bidPrice'
+      )
+      ?.textContent?.trim() || '';
   const basePrice = parsePriceNumber(binPriceText) ?? ld.price;
 
   const shipText =

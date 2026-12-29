@@ -568,8 +568,10 @@ export async function extractCurrentPageInBrowser(): Promise<ExtractedProductPag
     const readEbayPrice = (): number | null => {
       const txt =
         document.querySelector('[data-testid="x-bin-price"] .ux-textspans')?.textContent?.trim() ||
+        document.querySelector('[data-testid="x-bid-price"] .ux-textspans')?.textContent?.trim() ||
+        document.querySelector('.x-bid-price .ux-textspans')?.textContent?.trim() ||
         document.querySelector('.x-price-primary .ux-textspans')?.textContent?.trim() ||
-        document.querySelector('#prcIsum')?.textContent?.trim() ||
+        document.querySelector('#prcIsum, #prcIsum_bidPrice')?.textContent?.trim() ||
         '';
       return parsePrice(txt);
     };

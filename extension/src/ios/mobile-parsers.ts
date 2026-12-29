@@ -15,9 +15,9 @@ export const FB_TYPED_QUERY_STORAGE_KEY = 'cheapcheck_ios_fb_typed_query';
 export function sanitizeExtractedQuery(raw: string): string {
   if (!raw) return '';
   const cleaned = raw
-    // Strip BMP Private Use Area (\uE000-\uF8FF), Supplementary PUA (\u{F0000}-\u{10FFFF}), replacement & control chars
+    // Strip BMP Private Use Area (\uE000-\uF8FF), Supplementary PUA surrogate pairs (\uDB80-\uDBFF + \uDC00-\uDFFF), replacement & control chars
     .replace(/[\uE000-\uF8FF\uFFFD\u0000-\u001F\u007F-\u009F\u200B-\u200F\uFEFF]/g, '')
-    .replace(/[\u{F0000}-\u{10FFFF}]/gu, '')
+    .replace(/[\uDB80-\uDBFF][\uDC00-\uDFFF]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 
