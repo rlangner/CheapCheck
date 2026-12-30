@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         CheapCheck Ping Test
-// @version      1.0.21
+// @version      1.0.22
 // @match        https://*.ebay.com/*
 // @match        https://*.facebook.com/*
 // @match        https://facebook.com/*

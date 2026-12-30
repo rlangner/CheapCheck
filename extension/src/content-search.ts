@@ -374,6 +374,14 @@ function renderOverlay(): void {
       .b-amber { background: rgba(245,158,11,0.18); color: #fbbf24; }
       .b-red { background: rgba(239,68,68,0.16); color: #f87171; }
       .b-gray { background: #1e293b; color: #94a3b8; }
+      .desc-title {
+        font-weight: 600; color: #f1f5f9; line-height: 1.3;
+        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+      }
+      .desc-meta {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+        margin-top: 3px; font-size: 11px; color: #94a3b8;
+      }
       .detail { background: #0f172a; padding: 9px 10px; font-size: 12px; color: #cbd5e1; }
       .detail-meta { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0; font-size: 11px; color: #94a3b8; }
       a.link { color: #60a5fa; text-decoration: none; font-weight: 600; }
@@ -463,9 +471,8 @@ function renderOverlay(): void {
         <table>
           <thead>
             <tr>
-              <th data-sort="store">Store ${sortKey === 'store' ? (sortAsc ? '↑' : '↓') : ''}</th>
+              <th data-sort="store">Listing ${sortKey === 'store' ? (sortAsc ? '↑' : '↓') : ''}</th>
               <th data-sort="price">Verified Total ${sortKey === 'price' ? (sortAsc ? '↑' : '↓') : ''}</th>
-              <th data-sort="variant">Selected Variant ${sortKey === 'variant' ? (sortAsc ? '↑' : '↓') : ''}</th>
               <th style="text-align:right">Link</th>
             </tr>
           </thead>
@@ -475,22 +482,25 @@ function renderOverlay(): void {
                 const isBest = lowestPrice !== null && r.verifiedTotalPrice === lowestPrice;
                 const expanded = expandedRowIds.has(r.canonicalUrl);
                 const cond = conditionLabel(r.condition);
+                const hasSpecificVariant =
+                  Boolean(r.selectedVariant) && r.selectedVariant !== 'Standard listing';
                 const deltaHtml =
                   r.priceDelta !== null && r.priceDelta > 1
                     ? ` <span class="badge b-amber">+${formatMoney(r.priceDelta, r.currency)} vs ad</span>`
                     : '';
                 return `
                   <tr class="row ${isBest ? 'best' : ''}" data-expand="${escapeHtml(r.canonicalUrl)}">
-                    <td>
-                      <strong>${escapeHtml(r.store)}</strong>
-                      ${r.isAuction ? ' <span class="badge b-amber">Auction</span>' : ''}
-                      ${cond ? ` <span class="badge b-gray">${cond}</span>` : ''}
+                    <td style="max-width:390px;">
+                      <div class="desc-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</div>
+                      <div class="desc-meta">
+                        <span>${escapeHtml(r.store)}</span>
+                        ${hasSpecificVariant ? `<span class="badge b-green">${escapeHtml((r.selectedVariant || '').slice(0, 42))}</span>` : ''}
+                        ${r.isAuction ? '<span class="badge b-amber">Auction</span>' : ''}
+                        ${cond ? `<span class="badge b-gray">${cond}</span>` : ''}
+                      </div>
                     </td>
                     <td class="price ${isBest ? 'price-best' : ''}">
                       ${formatMoney(r.verifiedTotalPrice, r.currency)}${deltaHtml}
-                    </td>
-                    <td style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(r.selectedVariant || r.title)}">
-                      ${escapeHtml(r.selectedVariant || 'Standard listing')}
                     </td>
                     <td style="text-align:right;white-space:nowrap;">
                       ${
@@ -502,7 +512,7 @@ function renderOverlay(): void {
                   </tr>
                   ${
                     expanded
-                      ? `<tr><td colspan="4" class="detail">
+                      ? `<tr><td colspan="3" class="detail">
                           <div style="font-weight:600;color:#f8fafc;">${escapeHtml(r.title)}</div>
                           <div class="detail-meta">
                             <span>Ad: <strong>${formatMoney(r.advertisedPrice, r.currency)}</strong></span>
@@ -538,11 +548,20 @@ function renderOverlay(): void {
                 .map(
                   (r) => `
                 <tr>
-                  <td><strong>${escapeHtml(r.store)}</strong></td>
+                  <td style="max-width:390px;">
+                    <div class="desc-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</div>
+                    <div class="desc-meta">
+                      <span>${escapeHtml(r.store)}</span>
+                      <span>· ${escapeHtml(r.reason)}</span>
+                    </div>
+                  </td>
                   <td class="price">${formatMoney(r.advertisedPrice, r.currency)}</td>
-                  <td style="color:#94a3b8;">${escapeHtml(r.reason)}</td>
                   <td style="text-align:right;white-space:nowrap;">
-                    <a class="link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>
+                    ${
+                      r.url.startsWith('gshop-card://') || r.url.startsWith('fb-tile://')
+                        ? `<button class="btn" data-card-open="${escapeHtml(r.canonicalUrl)}">View</button>`
+                        : `<a class="link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
+                    }
                   </td>
                 </tr>`
                 )
